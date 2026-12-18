@@ -17,6 +17,7 @@ from src.apex.cleaning.lap_cleaner import (  # noqa: E402
     validate_key_integrity,
     validate_positive_durations,
     validate_required_columns,
+    validate_sector_sum,
 )
 
 RAW_DATASET_PATH = PROJECT_ROOT / "data" / "raw" / "2024_bahrain_race_laps.parquet"
@@ -39,6 +40,7 @@ def main() -> int:
         ("Required columns", validate_required_columns),
         ("Key integrity", validate_key_integrity),
         ("Positive durations", validate_positive_durations),
+        ("Sector sum", validate_sector_sum),
     )
 
     for label, check_fn in checks:

@@ -122,3 +122,50 @@ def validate_positive_durations(df: pd.DataFrame) -> None:
             "Non-null duration values must be strictly positive (> 0); "
             f"found zero or negative value(s): {invalid_counts}"
         )
+
+
+def validate_sector_sum(df: pd.DataFrame, tolerance: float = 0.01) -> None:
+    """Validate that complete sector durations sum to ``lap_duration`` within ``tolerance``.
+
+    Checks timing consistency across rows where ``lap_duration`` and all three
+    sector durations are present. Rows missing one or more timing fields are
+    skipped without modification or imputation.
+
+    Args:
+        df: Lap DataFrame containing ``lap_duration`` and sector duration
+            columns. The DataFrame is not modified.
+        tolerance: Maximum allowed absolute difference in seconds between
+            ``lap_duration`` and the sum of sectors 1–3. Must be non-negative.
+
+    Raises:
+        ValueError: If ``tolerance`` is negative, any required duration column
+            is missing, or any complete row exceeds ``tolerance``.
+    """
+    if pd.isna(tolerance) or tolerance < 0:
+        raise ValueError(f"tolerance must be non-negative; got {tolerance!r}.")
+
+    missing_duration_cols = [col for col in DURATION_COLUMNS if col not in df.columns]
+    if missing_duration_cols:
+        raise ValueError(
+            f"Cannot validate sector sum; missing column(s): {missing_duration_cols}"
+        )
+
+    complete_mask = df[list(DURATION_COLUMNS)].notna().all(axis=1)
+    if not complete_mask.any():
+        return
+
+    sector_sum = (
+        df.loc[complete_mask, "duration_sector_1"]
+        + df.loc[complete_mask, "duration_sector_2"]
+        + df.loc[complete_mask, "duration_sector_3"]
+    )
+    differences = (df.loc[complete_mask, "lap_duration"] - sector_sum).abs()
+    exceeds_mask = differences > tolerance
+
+    if exceeds_mask.any():
+        inconsistent_count = int(exceeds_mask.sum())
+        max_diff = float(differences.loc[exceeds_mask].max())
+        raise ValueError(
+            f"Sector sum differs from lap_duration by more than {tolerance}s in "
+            f"{inconsistent_count} row(s); maximum observed difference: {max_diff:.6f}s."
+        )
