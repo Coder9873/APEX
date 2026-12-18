@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+from typing import Literal
+import warnings
+
+import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "session_key",
@@ -26,6 +33,18 @@ DURATION_COLUMNS: tuple[str, ...] = (
     "duration_sector_1",
     "duration_sector_2",
     "duration_sector_3",
+)
+
+PIT_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "session_key",
+    "driver_number",
+    "lap_number",
+    "pit_duration",
+)
+
+PIT_ENRICHMENT_COLUMNS: tuple[str, ...] = (
+    "has_pit_stop",
+    "pit_duration",
 )
 
 
@@ -169,3 +188,153 @@ def validate_sector_sum(df: pd.DataFrame, tolerance: float = 0.01) -> None:
             f"Sector sum differs from lap_duration by more than {tolerance}s in "
             f"{inconsistent_count} row(s); maximum observed difference: {max_diff:.6f}s."
         )
+
+
+def _is_valid_integer_key(series: pd.Series) -> bool:
+    """Return True when a Series uses a non-boolean integer dtype."""
+    return bool(
+        pd.api.types.is_integer_dtype(series.dtype)
+        and not pd.api.types.is_bool_dtype(series.dtype)
+    )
+
+
+def _validate_compatible_key_dtypes(
+    laps_df: pd.DataFrame,
+    pit_df: pd.DataFrame,
+) -> None:
+    """Verify that composite key columns have compatible non-boolean integer dtypes."""
+    for col in KEY_COLUMNS:
+        if not laps_df.empty and not _is_valid_integer_key(laps_df[col]):
+            raise ValueError(
+                f"laps_df key column '{col}' must have an integer dtype; "
+                f"got {laps_df[col].dtype}."
+            )
+        if not pit_df.empty and not _is_valid_integer_key(pit_df[col]):
+            raise ValueError(
+                f"pit_df key column '{col}' must have an integer dtype; "
+                f"got {pit_df[col].dtype}."
+            )
+
+
+def enrich_laps_with_pit_stops(
+    laps_df: pd.DataFrame,
+    pit_df: pd.DataFrame,
+    *,
+    on_unmatched: Literal["warn", "raise"] = "warn",
+) -> pd.DataFrame:
+    """Enrich lap records with pit-stop flags and durations by composite key.
+
+    Matches ``pit_df`` onto ``laps_df`` using ``(session_key, driver_number,
+    lap_number)`` without mutating either input DataFrame, altering row order or
+    index, or replacing missing ``pit_duration`` values with zero.
+
+    Args:
+        laps_df: Lap DataFrame containing the composite key columns and not
+            already containing ``has_pit_stop`` or ``pit_duration``.
+        pit_df: Pit-stop DataFrame containing the composite key columns and
+            ``pit_duration``, or an empty DataFrame (including zero columns).
+        on_unmatched: How to handle pit-stop records whose composite key does
+            not exist in ``laps_df``: ``"warn"`` (emit warning) or ``"raise"``
+            (raise ``ValueError``).
+
+    Returns:
+        A new DataFrame preserving all original lap rows, columns, ordering,
+        and index, with ``has_pit_stop`` (``bool``) and ``pit_duration``
+        (``float64``) appended.
+
+    Raises:
+        ValueError: If ``on_unmatched`` is invalid, target columns already
+            exist on ``laps_df``, required columns are missing, key integrity or
+            dtype compatibility checks fail, ``pit_duration`` is non-numeric, or
+            unmatched pit records exist when ``on_unmatched="raise"``.
+    """
+    if on_unmatched not in {"warn", "raise"}:
+        raise ValueError(
+            f"on_unmatched must be 'warn' or 'raise'; got {on_unmatched!r}."
+        )
+
+    existing_target_cols = [
+        col for col in PIT_ENRICHMENT_COLUMNS if col in laps_df.columns
+    ]
+    if existing_target_cols:
+        raise ValueError(
+            "laps_df already contains target enrichment column(s): "
+            f"{existing_target_cols}"
+        )
+
+    validate_key_integrity(laps_df)
+
+    # Handle empty pit DataFrames (including zero-column inputs from empty API responses).
+    if pit_df.empty:
+        if len(pit_df.columns) > 0:
+            missing_pit_cols = [
+                col for col in PIT_REQUIRED_COLUMNS if col not in pit_df.columns
+            ]
+            if missing_pit_cols:
+                raise ValueError(
+                    f"pit_df is missing required column(s): {missing_pit_cols}"
+                )
+        _validate_compatible_key_dtypes(laps_df, pit_df)
+        enriched = laps_df.copy()
+        enriched["has_pit_stop"] = pd.Series(False, index=enriched.index, dtype=bool)
+        enriched["pit_duration"] = pd.Series(
+            np.nan, index=enriched.index, dtype="float64"
+        )
+        return enriched
+
+    missing_pit_cols = [col for col in PIT_REQUIRED_COLUMNS if col not in pit_df.columns]
+    if missing_pit_cols:
+        raise ValueError(
+            f"pit_df is missing required column(s): {missing_pit_cols}"
+        )
+
+    validate_key_integrity(pit_df)
+    _validate_compatible_key_dtypes(laps_df, pit_df)
+
+    pit_projection = pit_df[list(PIT_REQUIRED_COLUMNS)].copy()
+    pit_projection["pit_duration"] = pd.to_numeric(
+        pit_projection["pit_duration"], errors="raise"
+    ).astype("float64")
+
+    # Detect pit records that do not match any row in laps_df so they are never
+    # silently discarded by the left join.
+    unmatched_check = pit_projection[list(KEY_COLUMNS)].merge(
+        laps_df[list(KEY_COLUMNS)],
+        on=list(KEY_COLUMNS),
+        how="left",
+        indicator=True,
+    )
+    unmatched_rows = unmatched_check.loc[
+        unmatched_check["_merge"] == "left_only", list(KEY_COLUMNS)
+    ]
+    if not unmatched_rows.empty:
+        unmatched_keys = [
+            tuple(int(val) for val in row)
+            for row in unmatched_rows.itertuples(index=False, name=None)
+        ]
+        message = (
+            f"Found {len(unmatched_keys)} unmatched pit-stop record(s) not present in "
+            f"laps_df for (session_key, driver_number, lap_number): {unmatched_keys}"
+        )
+        if on_unmatched == "raise":
+            raise ValueError(message)
+        logger.warning(message)
+        warnings.warn(message, UserWarning, stacklevel=2)
+
+    enriched = pd.merge(
+        laps_df,
+        pit_projection,
+        on=list(KEY_COLUMNS),
+        how="left",
+        sort=False,
+        validate="one_to_one",
+        indicator="_pit_match",
+    )
+    enriched.index = laps_df.index
+
+    # Derive has_pit_stop from successful key match rather than pit_duration.notna()
+    # so matched pit stops with missing pit_duration still report True.
+    enriched["has_pit_stop"] = (enriched["_pit_match"] == "both").astype(bool)
+    enriched["pit_duration"] = enriched["pit_duration"].astype("float64")
+    expected_columns = [*laps_df.columns.tolist(), *PIT_ENRICHMENT_COLUMNS]
+    return enriched[expected_columns]

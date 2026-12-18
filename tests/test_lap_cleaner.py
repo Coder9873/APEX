@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+
+import numpy as np
 import pandas as pd
 import pytest
 
 from apex.cleaning.lap_cleaner import (
+    enrich_laps_with_pit_stops,
     validate_key_integrity,
     validate_positive_durations,
     validate_required_columns,
@@ -211,3 +215,208 @@ def test_validate_sector_sum_raises_when_duration_columns_missing() -> None:
 
     with pytest.raises(ValueError, match="missing column"):
         validate_sector_sum(df)
+
+
+def _make_enrichment_laps_df() -> pd.DataFrame:
+    """Build a small multi-driver synthetic lap DataFrame for pit-enrichment tests."""
+    return pd.DataFrame(
+        {
+            "session_key": [9472, 9472, 9472, 9472],
+            "driver_number": [2, 1, 2, 1],
+            "lap_number": [11, 17, 10, 18],
+            "lap_duration": [132.438, 99.896, 161.860, 114.200],
+            "extra_note": ["out_2", "in_1", "in_2", "out_1"],
+        },
+        index=pd.Index(["row_a", "row_b", "row_c", "row_d"], name="lap_row_id"),
+    )
+
+
+def _make_enrichment_pit_df() -> pd.DataFrame:
+    """Build a matching synthetic pit DataFrame across multiple drivers."""
+    return pd.DataFrame(
+        {
+            "session_key": [9472, 9472],
+            "driver_number": [1, 2],
+            "lap_number": [17, 10],
+            "pit_duration": [25.0, 35.7],
+        }
+    )
+
+
+def test_enrich_laps_with_pit_stops_matches_multiple_drivers_and_preserves_layout() -> None:
+    laps_df = _make_enrichment_laps_df()
+    pit_df = _make_enrichment_pit_df()
+    laps_snapshot = laps_df.copy(deep=True)
+    pit_snapshot = pit_df.copy(deep=True)
+
+    enriched = enrich_laps_with_pit_stops(laps_df, pit_df)
+
+    # Original DataFrames are untouched.
+    assert laps_df.equals(laps_snapshot)
+    assert pit_df.equals(pit_snapshot)
+
+    # Original rows, ordering, index, and columns are preserved.
+    assert enriched.index.equals(laps_df.index)
+    assert enriched.index.name == "lap_row_id"
+    assert enriched["lap_number"].tolist() == [11, 17, 10, 18]
+    assert enriched["driver_number"].tolist() == [2, 1, 2, 1]
+    assert enriched["extra_note"].tolist() == ["out_2", "in_1", "in_2", "out_1"]
+    assert list(enriched.columns) == [
+        *laps_df.columns.tolist(),
+        "has_pit_stop",
+        "pit_duration",
+    ]
+
+    # Matched pit flags and durations (missing values stay NaN, never 0.0).
+    assert enriched["has_pit_stop"].dtype == bool
+    assert enriched["pit_duration"].dtype == np.float64
+    assert enriched["has_pit_stop"].tolist() == [False, True, True, False]
+    assert pd.isna(enriched.loc["row_a", "pit_duration"])
+    assert enriched.loc["row_b", "pit_duration"] == pytest.approx(25.0)
+    assert enriched.loc["row_c", "pit_duration"] == pytest.approx(35.7)
+    assert pd.isna(enriched.loc["row_d", "pit_duration"])
+
+
+def test_enrich_laps_with_pit_stops_preserves_flag_when_pit_duration_is_missing() -> None:
+    laps_df = _make_enrichment_laps_df()
+    pit_df = pd.DataFrame(
+        {
+            "session_key": [9472],
+            "driver_number": [2],
+            "lap_number": [10],
+            "pit_duration": [float("nan")],
+        }
+    )
+
+    enriched = enrich_laps_with_pit_stops(laps_df, pit_df)
+
+    assert enriched.loc["row_c", "has_pit_stop"] == True  # noqa: E712
+    assert pd.isna(enriched.loc["row_c", "pit_duration"])
+    assert enriched.loc["row_a", "has_pit_stop"] == False  # noqa: E712
+
+
+def test_enrich_laps_with_pit_stops_handles_empty_and_zero_column_pit_dataframes() -> None:
+    laps_df = _make_enrichment_laps_df()
+
+    for empty_pit in (
+        pd.DataFrame(),
+        pd.DataFrame(
+            columns=["session_key", "driver_number", "lap_number", "pit_duration"]
+        ),
+    ):
+        enriched = enrich_laps_with_pit_stops(laps_df, empty_pit)
+        assert enriched.index.equals(laps_df.index)
+        assert enriched["has_pit_stop"].dtype == bool
+        assert enriched["pit_duration"].dtype == np.float64
+        assert not enriched["has_pit_stop"].any()
+        assert enriched["pit_duration"].isna().all()
+
+
+def test_enrich_laps_with_pit_stops_reports_unmatched_pit_records_in_warn_and_raise_modes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    laps_df = _make_enrichment_laps_df()
+    pit_df = pd.DataFrame(
+        {
+            "session_key": [9472, 9472],
+            "driver_number": [1, 99],
+            "lap_number": [17, 45],
+            "pit_duration": [25.0, 26.5],
+        }
+    )
+
+    with caplog.at_level(logging.WARNING), pytest.warns(UserWarning, match="unmatched"):
+        enriched = enrich_laps_with_pit_stops(laps_df, pit_df, on_unmatched="warn")
+
+    assert "unmatched" in caplog.text.lower()
+    assert "(9472, 99, 45)" in caplog.text
+    assert enriched.loc["row_b", "has_pit_stop"] == True  # noqa: E712
+    assert enriched.loc["row_b", "pit_duration"] == pytest.approx(25.0)
+
+    with pytest.raises(ValueError, match="unmatched"):
+        enrich_laps_with_pit_stops(laps_df, pit_df, on_unmatched="raise")
+
+
+def test_enrich_laps_with_pit_stops_raises_on_invalid_on_unmatched_option() -> None:
+    with pytest.raises(ValueError, match="on_unmatched"):
+        enrich_laps_with_pit_stops(
+            _make_enrichment_laps_df(),
+            _make_enrichment_pit_df(),
+            on_unmatched="ignore",  # type: ignore[arg-type]
+        )
+
+
+def test_enrich_laps_with_pit_stops_raises_when_required_columns_missing() -> None:
+    laps_df = _make_enrichment_laps_df()
+    pit_df = _make_enrichment_pit_df()
+
+    with pytest.raises(ValueError, match="missing key column"):
+        enrich_laps_with_pit_stops(laps_df.drop(columns=["lap_number"]), pit_df)
+
+    with pytest.raises(ValueError, match="missing required column"):
+        enrich_laps_with_pit_stops(laps_df, pit_df.drop(columns=["pit_duration"]))
+
+    empty_bad_pit = pd.DataFrame(columns=["session_key", "driver_number"])
+    with pytest.raises(ValueError, match="missing required column"):
+        enrich_laps_with_pit_stops(laps_df, empty_bad_pit)
+
+
+def test_enrich_laps_with_pit_stops_raises_on_duplicate_or_null_keys() -> None:
+    laps_df = _make_enrichment_laps_df()
+    pit_df = _make_enrichment_pit_df()
+
+    dup_pit = pd.concat([pit_df, pit_df.iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="not unique"):
+        enrich_laps_with_pit_stops(laps_df, dup_pit)
+
+    null_pit = pd.DataFrame(
+        {
+            "session_key": [9472],
+            "driver_number": [None],
+            "lap_number": [17],
+            "pit_duration": [25.0],
+        }
+    )
+    with pytest.raises(ValueError, match="null"):
+        enrich_laps_with_pit_stops(laps_df, null_pit)
+
+    dup_laps = pd.concat([laps_df, laps_df.iloc[[0]]], ignore_index=False)
+    with pytest.raises(ValueError, match="not unique"):
+        enrich_laps_with_pit_stops(dup_laps, pit_df)
+
+
+@pytest.mark.parametrize(
+    "bad_driver_values",
+    [
+        ["1", "2"],
+        [1.0, 2.0],
+        [True, False],
+    ],
+)
+def test_enrich_laps_with_pit_stops_raises_on_incompatible_key_dtypes(
+    bad_driver_values: list[object],
+) -> None:
+    laps_df = _make_enrichment_laps_df()
+    bad_pit_df = pd.DataFrame(
+        {
+            "session_key": [9472, 9472],
+            "driver_number": bad_driver_values,
+            "lap_number": [17, 10],
+            "pit_duration": [25.0, 35.7],
+        }
+    )
+
+    with pytest.raises(ValueError, match="integer dtype"):
+        enrich_laps_with_pit_stops(laps_df, bad_pit_df)
+
+
+@pytest.mark.parametrize("existing_col", ["has_pit_stop", "pit_duration"])
+def test_enrich_laps_with_pit_stops_raises_when_target_column_already_exists(
+    existing_col: str,
+) -> None:
+    laps_df = _make_enrichment_laps_df()
+    laps_df[existing_col] = None
+    pit_df = _make_enrichment_pit_df()
+
+    with pytest.raises(ValueError, match="already contains"):
+        enrich_laps_with_pit_stops(laps_df, pit_df)
