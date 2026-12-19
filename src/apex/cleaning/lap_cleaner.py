@@ -47,6 +47,32 @@ PIT_ENRICHMENT_COLUMNS: tuple[str, ...] = (
     "pit_duration",
 )
 
+STINT_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "session_key",
+    "driver_number",
+    "stint_number",
+    "lap_start",
+    "lap_end",
+    "compound",
+    "tyre_age_at_start",
+)
+
+STINT_INTEGER_COLUMNS: tuple[str, ...] = (
+    "session_key",
+    "driver_number",
+    "stint_number",
+    "lap_start",
+    "lap_end",
+    "tyre_age_at_start",
+)
+
+STINT_ENRICHMENT_COLUMNS: tuple[str, ...] = (
+    "stint_number",
+    "compound",
+    "tyre_age_at_start",
+    "tyre_age_on_lap",
+)
+
 
 def validate_required_columns(df: pd.DataFrame) -> None:
     """Validate that all columns required for lap cleaning are present.
@@ -337,4 +363,210 @@ def enrich_laps_with_pit_stops(
     enriched["has_pit_stop"] = (enriched["_pit_match"] == "both").astype(bool)
     enriched["pit_duration"] = enriched["pit_duration"].astype("float64")
     expected_columns = [*laps_df.columns.tolist(), *PIT_ENRICHMENT_COLUMNS]
+    return enriched[expected_columns]
+
+
+def _validate_stint_ranges_no_overlap(stints_df: pd.DataFrame) -> None:
+    """Reject overlapping stint lap intervals within the same session and driver."""
+    ordered = stints_df.sort_values(
+        by=["session_key", "driver_number", "lap_start", "lap_end", "stint_number"]
+    )
+    for (session_key, driver_number), group in ordered.groupby(
+        ["session_key", "driver_number"], sort=False
+    ):
+        prev_end: int | None = None
+        prev_stint: int | None = None
+        prev_start: int | None = None
+        for row in group.itertuples(index=False):
+            curr_start = int(row.lap_start)
+            curr_end = int(row.lap_end)
+            curr_stint = int(row.stint_number)
+            if prev_end is not None and curr_start <= prev_end:
+                raise ValueError(
+                    "Overlapping stint lap ranges for "
+                    f"(session_key={int(session_key)}, driver_number={int(driver_number)}): "
+                    f"stint {prev_stint} ({prev_start}-{prev_end}) overlaps "
+                    f"stint {curr_stint} ({curr_start}-{curr_end})."
+                )
+            prev_start = curr_start
+            prev_end = curr_end
+            prev_stint = curr_stint
+
+
+def enrich_laps_with_stints(
+    laps_df: pd.DataFrame,
+    stints_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Enrich lap records with stint metadata and calculated lap-level tyre age.
+
+    Matches each lap in ``laps_df`` to a unique stint in ``stints_df`` where
+    ``session_key`` and ``driver_number`` match and
+    ``lap_start <= lap_number <= lap_end``. Preserves input DataFrames, row
+    order, index, and existing columns.
+
+    Args:
+        laps_df: Lap DataFrame containing ``(session_key, driver_number,
+            lap_number)`` and not already containing any stint enrichment columns.
+        stints_df: Stint DataFrame containing ``session_key``, ``driver_number``,
+            ``stint_number``, ``lap_start``, ``lap_end``, ``compound``, and
+            ``tyre_age_at_start``.
+
+    Returns:
+        A new DataFrame with original columns preserved in order, followed by
+        ``stint_number``, ``compound``, ``tyre_age_at_start``, and
+        ``tyre_age_on_lap``.
+
+    Raises:
+        ValueError: If target columns already exist, required columns are
+            missing, keys contain nulls/duplicates or incompatible dtypes, stint
+            boundaries are invalid or overlapping, or any lap matches zero or
+            multiple stints.
+    """
+    existing_target_cols = [
+        col for col in STINT_ENRICHMENT_COLUMNS if col in laps_df.columns
+    ]
+    if existing_target_cols:
+        raise ValueError(
+            "laps_df already contains target enrichment column(s): "
+            f"{existing_target_cols}"
+        )
+
+    validate_key_integrity(laps_df)
+    if not laps_df.empty:
+        for col in KEY_COLUMNS:
+            if not _is_valid_integer_key(laps_df[col]):
+                raise ValueError(
+                    f"laps_df key column '{col}' must have an integer dtype; "
+                    f"got {laps_df[col].dtype}."
+                )
+
+    if stints_df.empty:
+        if len(stints_df.columns) > 0:
+            missing_stint_cols = [
+                col for col in STINT_REQUIRED_COLUMNS if col not in stints_df.columns
+            ]
+            if missing_stint_cols:
+                raise ValueError(
+                    f"stints_df is missing required column(s): {missing_stint_cols}"
+                )
+        if laps_df.empty:
+            enriched = laps_df.copy()
+            enriched["stint_number"] = pd.Series(dtype="int64")
+            enriched["compound"] = pd.Series(dtype="object")
+            enriched["tyre_age_at_start"] = pd.Series(dtype="int64")
+            enriched["tyre_age_on_lap"] = pd.Series(dtype="int64")
+            return enriched
+        raise ValueError(
+            f"stints_df is empty; {len(laps_df)} lap(s) have no matching stint."
+        )
+
+    missing_stint_cols = [
+        col for col in STINT_REQUIRED_COLUMNS if col not in stints_df.columns
+    ]
+    if missing_stint_cols:
+        raise ValueError(
+            f"stints_df is missing required column(s): {missing_stint_cols}"
+        )
+
+    null_counts = {
+        col: int(stints_df[col].isna().sum())
+        for col in STINT_REQUIRED_COLUMNS
+        if stints_df[col].isna().any()
+    }
+    if null_counts:
+        raise ValueError(f"stints_df contains null values: {null_counts}")
+
+    for col in STINT_INTEGER_COLUMNS:
+        if not _is_valid_integer_key(stints_df[col]):
+            raise ValueError(
+                f"stints_df column '{col}' must have an integer dtype; "
+                f"got {stints_df[col].dtype}."
+            )
+
+    stint_key_cols = ["session_key", "driver_number", "stint_number"]
+    dup_stints = stints_df.duplicated(subset=stint_key_cols, keep=False)
+    if dup_stints.any():
+        raise ValueError(
+            "Composite stint key (session_key, driver_number, stint_number) is not "
+            f"unique; found {int(dup_stints.sum())} conflicting row(s)."
+        )
+
+    if (stints_df["stint_number"] <= 0).any():
+        raise ValueError("stints_df 'stint_number' values must be positive (>= 1).")
+    if (stints_df["lap_start"] <= 0).any() or (stints_df["lap_end"] <= 0).any():
+        raise ValueError("stints_df 'lap_start' and 'lap_end' must be positive (>= 1).")
+    if (stints_df["tyre_age_at_start"] < 0).any():
+        raise ValueError("stints_df 'tyre_age_at_start' must be non-negative (>= 0).")
+    if (stints_df["lap_start"] > stints_df["lap_end"]).any():
+        raise ValueError("stints_df contains rows where lap_start > lap_end.")
+
+    _validate_stint_ranges_no_overlap(stints_df)
+
+    if laps_df.empty:
+        enriched = laps_df.copy()
+        enriched["stint_number"] = pd.Series(dtype="int64")
+        enriched["compound"] = pd.Series(dtype="object")
+        enriched["tyre_age_at_start"] = pd.Series(dtype="int64")
+        enriched["tyre_age_on_lap"] = pd.Series(dtype="int64")
+        return enriched
+
+    # Match each lap row (tracked by _orig_pos) to stint intervals.
+    laps_lookup = laps_df[list(KEY_COLUMNS)].copy()
+    laps_lookup["_orig_pos"] = np.arange(len(laps_df), dtype=np.int64)
+
+    stints_projection = stints_df[list(STINT_REQUIRED_COLUMNS)].copy()
+    candidates = laps_lookup.merge(
+        stints_projection,
+        on=["session_key", "driver_number"],
+        how="left",
+    )
+    in_range_mask = (
+        candidates["lap_start"].notna()
+        & (candidates["lap_number"] >= candidates["lap_start"])
+        & (candidates["lap_number"] <= candidates["lap_end"])
+    )
+    matched = candidates.loc[in_range_mask].copy()
+
+    match_counts = matched.groupby("_orig_pos").size().reindex(
+        laps_lookup["_orig_pos"], fill_value=0
+    )
+
+    unmatched_positions = match_counts[match_counts == 0].index.to_numpy()
+    if len(unmatched_positions) > 0:
+        unmatched_sample = [
+            tuple(int(v) for v in row)
+            for row in laps_lookup.iloc[unmatched_positions[:5]][
+                list(KEY_COLUMNS)
+            ].itertuples(index=False, name=None)
+        ]
+        raise ValueError(
+            f"{len(unmatched_positions)} lap(s) had no matching stint for "
+            f"(session_key, driver_number, lap_number); sample: {unmatched_sample}"
+        )
+
+    multi_positions = match_counts[match_counts > 1].index.to_numpy()
+    if len(multi_positions) > 0:
+        multi_sample = [
+            tuple(int(v) for v in row)
+            for row in laps_lookup.iloc[multi_positions[:5]][
+                list(KEY_COLUMNS)
+            ].itertuples(index=False, name=None)
+        ]
+        raise ValueError(
+            f"{len(multi_positions)} lap(s) matched multiple stints for "
+            f"(session_key, driver_number, lap_number); sample: {multi_sample}"
+        )
+
+    matched = matched.sort_values(by="_orig_pos").reset_index(drop=True)
+
+    enriched = laps_df.copy()
+    enriched["stint_number"] = matched["stint_number"].to_numpy(dtype="int64")
+    enriched["compound"] = matched["compound"].to_numpy()
+    enriched["tyre_age_at_start"] = matched["tyre_age_at_start"].to_numpy(dtype="int64")
+    enriched["tyre_age_on_lap"] = (
+        matched["tyre_age_at_start"].to_numpy(dtype="int64")
+        + (matched["lap_number"].to_numpy(dtype="int64") - matched["lap_start"].to_numpy(dtype="int64"))
+    )
+
+    expected_columns = [*laps_df.columns.tolist(), *STINT_ENRICHMENT_COLUMNS]
     return enriched[expected_columns]

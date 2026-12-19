@@ -10,6 +10,7 @@ import pytest
 
 from apex.cleaning.lap_cleaner import (
     enrich_laps_with_pit_stops,
+    enrich_laps_with_stints,
     validate_key_integrity,
     validate_positive_durations,
     validate_required_columns,
@@ -420,3 +421,222 @@ def test_enrich_laps_with_pit_stops_raises_when_target_column_already_exists(
 
     with pytest.raises(ValueError, match="already contains"):
         enrich_laps_with_pit_stops(laps_df, pit_df)
+
+
+def _make_stint_enrichment_laps_df() -> pd.DataFrame:
+    """Build a synthetic multi-driver, out-of-order lap DataFrame for stint tests."""
+    return pd.DataFrame(
+        {
+            "session_key": [9472, 9472, 9472, 9472, 9472],
+            "driver_number": [2, 1, 2, 1, 2],
+            "lap_number": [12, 1, 11, 18, 1],
+            "lap_duration": [98.493, 110.2, 132.438, 97.1, 112.0],
+            "has_pit_stop": [False, False, False, False, False],
+        },
+        index=pd.Index(["l_a", "l_b", "l_c", "l_d", "l_e"], name="row_id"),
+    )
+
+
+def _make_stints_df() -> pd.DataFrame:
+    """Build synthetic OpenF1 stint definitions across two drivers."""
+    return pd.DataFrame(
+        {
+            "session_key": [9472, 9472, 9472, 9472],
+            "driver_number": [1, 1, 2, 2],
+            "stint_number": [1, 2, 1, 2],
+            "lap_start": [1, 18, 1, 11],
+            "lap_end": [17, 57, 10, 28],
+            "compound": ["SOFT", "HARD", "SOFT", "HARD"],
+            "tyre_age_at_start": [0, 3, 2, 0],
+        }
+    )
+
+
+def test_enrich_laps_with_stints_matches_multiple_drivers_and_calculates_tyre_age() -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    stints_df = _make_stints_df()
+    laps_snapshot = laps_df.copy(deep=True)
+    stints_snapshot = stints_df.copy(deep=True)
+
+    enriched = enrich_laps_with_stints(laps_df, stints_df)
+
+    # Input DataFrames remain unchanged.
+    assert laps_df.equals(laps_snapshot)
+    assert stints_df.equals(stints_snapshot)
+
+    # Row count, row order, index, and column order are preserved.
+    assert len(enriched) == len(laps_df)
+    assert enriched.index.equals(laps_df.index)
+    assert enriched.index.name == "row_id"
+    assert enriched["lap_number"].tolist() == [12, 1, 11, 18, 1]
+    assert list(enriched.columns) == [
+        *laps_df.columns.tolist(),
+        "stint_number",
+        "compound",
+        "tyre_age_at_start",
+        "tyre_age_on_lap",
+    ]
+
+    # Driver 2 lap 11 (stint 2, start=11, age_at_start=0) -> age_on_lap=0.
+    assert enriched.loc["l_c", "stint_number"] == 2
+    assert enriched.loc["l_c", "compound"] == "HARD"
+    assert enriched.loc["l_c", "tyre_age_at_start"] == 0
+    assert enriched.loc["l_c", "tyre_age_on_lap"] == 0
+
+    # Driver 2 lap 12 (stint 2, start=11, age_at_start=0) -> age_on_lap=1.
+    assert enriched.loc["l_a", "tyre_age_on_lap"] == 1
+
+    # Driver 2 lap 1 (stint 1, start=1, age_at_start=2) -> age_on_lap=2 (non-zero start).
+    assert enriched.loc["l_e", "stint_number"] == 1
+    assert enriched.loc["l_e", "compound"] == "SOFT"
+    assert enriched.loc["l_e", "tyre_age_at_start"] == 2
+    assert enriched.loc["l_e", "tyre_age_on_lap"] == 2
+
+    # Driver 1 lap 18 (stint 2, start=18, age_at_start=3) -> age_on_lap=3.
+    assert enriched.loc["l_d", "stint_number"] == 2
+    assert enriched.loc["l_d", "compound"] == "HARD"
+    assert enriched.loc["l_d", "tyre_age_at_start"] == 3
+    assert enriched.loc["l_d", "tyre_age_on_lap"] == 3
+
+
+def test_enrich_laps_with_stints_raises_when_required_columns_missing() -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    stints_df = _make_stints_df()
+
+    with pytest.raises(ValueError, match="missing key column"):
+        enrich_laps_with_stints(laps_df.drop(columns=["lap_number"]), stints_df)
+
+    with pytest.raises(ValueError, match="missing required column"):
+        enrich_laps_with_stints(laps_df, stints_df.drop(columns=["tyre_age_at_start"]))
+
+
+def test_enrich_laps_with_stints_raises_on_null_and_duplicate_keys() -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    stints_df = _make_stints_df()
+
+    null_laps = laps_df.copy()
+    null_laps.loc["l_a", "driver_number"] = None
+    with pytest.raises(ValueError, match="null"):
+        enrich_laps_with_stints(null_laps, stints_df)
+
+    dup_laps = pd.concat([laps_df, laps_df.iloc[[0]]], ignore_index=False)
+    with pytest.raises(ValueError, match="not unique"):
+        enrich_laps_with_stints(dup_laps, stints_df)
+
+    null_stints = stints_df.copy()
+    null_stints.loc[0, "compound"] = None
+    with pytest.raises(ValueError, match="null"):
+        enrich_laps_with_stints(laps_df, null_stints)
+
+    dup_stints = pd.concat([stints_df, stints_df.iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="not unique"):
+        enrich_laps_with_stints(laps_df, dup_stints)
+
+
+@pytest.mark.parametrize(
+    ("column", "bad_value"),
+    [
+        ("driver_number", "1"),
+        ("lap_start", 1.0),
+        ("tyre_age_at_start", True),
+    ],
+)
+def test_enrich_laps_with_stints_raises_on_invalid_dtypes(
+    column: str,
+    bad_value: object,
+) -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    bad_stints = _make_stints_df().copy()
+    bad_stints[column] = bad_value
+
+    with pytest.raises(ValueError, match="integer dtype"):
+        enrich_laps_with_stints(laps_df, bad_stints)
+
+
+@pytest.mark.parametrize(
+    ("updates", "expected_msg"),
+    [
+        ({"stint_number": 0}, "stint_number"),
+        ({"lap_start": 0}, "lap_start"),
+        ({"lap_end": -1}, "lap_end"),
+        ({"tyre_age_at_start": -1}, "tyre_age_at_start"),
+        ({"lap_start": 20, "lap_end": 10}, "lap_start > lap_end"),
+    ],
+)
+def test_enrich_laps_with_stints_raises_on_invalid_lap_boundaries(
+    updates: dict[str, int],
+    expected_msg: str,
+) -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    bad_stints = _make_stints_df().copy()
+    for col, val in updates.items():
+        bad_stints.loc[0, col] = val
+
+    with pytest.raises(ValueError, match=expected_msg):
+        enrich_laps_with_stints(laps_df, bad_stints)
+
+
+def test_enrich_laps_with_stints_raises_on_overlapping_stint_ranges() -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    overlapping_stints = _make_stints_df().copy()
+    # Driver 1 stint 1 (1-17) overlaps stint 2 (15-57).
+    overlapping_stints.loc[1, "lap_start"] = 15
+
+    with pytest.raises(ValueError, match="Overlapping stint lap ranges"):
+        enrich_laps_with_stints(laps_df, overlapping_stints)
+
+
+def test_enrich_laps_with_stints_raises_when_lap_has_no_matching_stint() -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    incomplete_stints = _make_stints_df().iloc[:2].copy()  # Only Driver 1 stints
+
+    with pytest.raises(ValueError, match="no matching stint"):
+        enrich_laps_with_stints(laps_df, incomplete_stints)
+
+
+def test_enrich_laps_with_stints_raises_when_lap_matches_multiple_stints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import apex.cleaning.lap_cleaner as lc
+
+    laps_df = _make_stint_enrichment_laps_df()
+    overlapping_stints = _make_stints_df().copy()
+    # Driver 1 lap 1 falls inside both stint 1 (1-17) and stint 2 (1-57).
+    overlapping_stints.loc[1, "lap_start"] = 1
+
+    monkeypatch.setattr(lc, "_validate_stint_ranges_no_overlap", lambda _df: None)
+    with pytest.raises(ValueError, match="matched multiple stints"):
+        enrich_laps_with_stints(laps_df, overlapping_stints)
+
+
+def test_enrich_laps_with_stints_handles_empty_stints_dataframe() -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+
+    with pytest.raises(ValueError, match="stints_df is empty"):
+        enrich_laps_with_stints(laps_df, pd.DataFrame())
+
+    empty_laps = laps_df.iloc[0:0].copy()
+    enriched_empty = enrich_laps_with_stints(empty_laps, pd.DataFrame())
+    assert enriched_empty.empty
+    assert list(enriched_empty.columns) == [
+        *empty_laps.columns.tolist(),
+        "stint_number",
+        "compound",
+        "tyre_age_at_start",
+        "tyre_age_on_lap",
+    ]
+
+
+@pytest.mark.parametrize(
+    "existing_col",
+    ["stint_number", "compound", "tyre_age_at_start", "tyre_age_on_lap"],
+)
+def test_enrich_laps_with_stints_raises_when_target_column_already_exists(
+    existing_col: str,
+) -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    laps_df[existing_col] = None
+    stints_df = _make_stints_df()
+
+    with pytest.raises(ValueError, match="already contains"):
+        enrich_laps_with_stints(laps_df, stints_df)
