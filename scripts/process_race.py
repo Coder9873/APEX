@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+from typing import Literal
 
 import pandas as pd
 
@@ -56,6 +57,7 @@ class RaceProcessingResult:
     compound_counts: dict[str, int]
     min_tyre_age: int | None
     max_tyre_age: int | None
+    unmatched_stint_lap_count: int = 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -86,6 +88,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_SECTOR_SUM_TOLERANCE})."
         ),
     )
+    parser.add_argument(
+        "--on-unmatched-stint",
+        choices=("raise", "allow_incomplete"),
+        default="raise",
+        help=(
+            "Policy for laps with no matching stint: 'raise' (default, strict) or "
+            "'allow_incomplete' (retain only unmatched laps with missing lap_duration)."
+        ),
+    )
     return parser
 
 
@@ -113,6 +124,7 @@ def process_race_datasets(
     project_root: Path = PROJECT_ROOT,
     overwrite: bool = False,
     sector_sum_tolerance: float = DEFAULT_SECTOR_SUM_TOLERANCE,
+    on_unmatched_stint: Literal["raise", "allow_incomplete"] = "raise",
 ) -> RaceProcessingResult:
     """Load raw Parquet inputs, validate, enrich with pit & stint metadata, and persist.
 
@@ -163,13 +175,17 @@ def process_race_datasets(
     _validate_session_key_matches(pit_df, config.session_key, RAW_PIT_FILENAME)
     _validate_session_key_matches(stints_df, config.session_key, RAW_STINTS_FILENAME)
 
-    # 5. Reuse existing pit-stop and stint enrichment functions strictly.
+    # 5. Reuse existing pit-stop and stint enrichment functions.
     pit_enriched_df = enrich_laps_with_pit_stops(
         laps_df,
         pit_df,
         on_unmatched="raise",
     )
-    enriched_df = enrich_laps_with_stints(pit_enriched_df, stints_df)
+    enriched_df = enrich_laps_with_stints(
+        pit_enriched_df,
+        stints_df,
+        on_unmatched=on_unmatched_stint,
+    )
 
     # 6. Verify row count, index, and original column preservation before saving.
     if len(enriched_df) != len(laps_df):
@@ -215,6 +231,7 @@ def process_race_datasets(
         compound_counts=compound_counts,
         min_tyre_age=min_age,
         max_tyre_age=max_age,
+        unmatched_stint_lap_count=int(enriched_df["stint_number"].isna().sum()),
     )
 
 
@@ -237,6 +254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"Raw dir:        {config.resolve_raw_data_dir(PROJECT_ROOT)}")
     print(f"Processed dir:  {config.resolve_processed_data_dir(PROJECT_ROOT)}")
     print(f"Overwrite mode: {args.overwrite}")
+    print(f"Stint policy:   {args.on_unmatched_stint}")
 
     try:
         result = process_race_datasets(
@@ -244,6 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             project_root=PROJECT_ROOT,
             overwrite=args.overwrite,
             sector_sum_tolerance=args.sector_sum_tolerance,
+            on_unmatched_stint=args.on_unmatched_stint,
         )
     except FileExistsError as exc:
         print(f"\nOverwrite protection triggered: {exc}")
@@ -266,6 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"  has_pit_stop=True / False:   {result.pit_stop_true_count} / {result.pit_stop_false_count}")
     print(f"  Non-null pit_duration count: {result.non_null_pit_duration_count}")
     print(f"  Compound distribution:       {result.compound_counts}")
+    print(f"  Unmatched incomplete laps:   {result.unmatched_stint_lap_count}")
     if result.min_tyre_age is not None and result.max_tyre_age is not None:
         print(f"  Tyre age on lap range:       {result.min_tyre_age} to {result.max_tyre_age}")
     print(f"  Saved enriched dataset to:   {result.output_path}")

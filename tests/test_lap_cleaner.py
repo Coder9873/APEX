@@ -640,3 +640,222 @@ def test_enrich_laps_with_stints_raises_when_target_column_already_exists(
 
     with pytest.raises(ValueError, match="already contains"):
         enrich_laps_with_stints(laps_df, stints_df)
+
+
+def test_enrich_laps_with_stints_all_matched_preserves_int64_dtypes() -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    stints_df = _make_stints_df()
+
+    enriched = enrich_laps_with_stints(laps_df, stints_df)
+    assert enriched["stint_number"].dtype == "int64"
+    assert enriched["tyre_age_at_start"].dtype == "int64"
+    assert enriched["tyre_age_on_lap"].dtype == "int64"
+
+    enriched_allow = enrich_laps_with_stints(
+        laps_df, stints_df, on_unmatched="allow_incomplete"
+    )
+    pd.testing.assert_frame_equal(enriched_allow, enriched)
+
+
+def test_enrich_laps_with_stints_explicit_raise_rejects_unmatched_incomplete_lap() -> None:
+    laps_df = _make_stint_enrichment_laps_df().copy()
+    laps_df.loc["l_f"] = {
+        "session_key": 9472,
+        "driver_number": 2,
+        "lap_number": 29,
+        "lap_duration": np.nan,
+        "has_pit_stop": False,
+    }
+    stints_df = _make_stints_df()
+
+    with pytest.raises(ValueError, match="no matching stint"):
+        enrich_laps_with_stints(laps_df, stints_df)
+
+    with pytest.raises(ValueError, match="no matching stint"):
+        enrich_laps_with_stints(laps_df, stints_df, on_unmatched="raise")
+
+
+def test_enrich_laps_with_stints_allow_incomplete_retains_unmatched_null_duration_lap() -> None:
+    laps_df = _make_stint_enrichment_laps_df().copy()
+    # Add unmatched incomplete lap (e.g., retirement lap past final stint lap_end).
+    extra = pd.DataFrame(
+        {
+            "session_key": [9472],
+            "driver_number": [2],
+            "lap_number": [29],
+            "lap_duration": [np.nan],
+            "has_pit_stop": [False],
+        },
+        index=pd.Index(["l_ret"], name="row_id"),
+    )
+    # Place it in the middle to verify row order and index preservation.
+    laps_df = pd.concat([laps_df.iloc[:2], extra, laps_df.iloc[2:]])
+    stints_df = _make_stints_df()
+
+    laps_snapshot = laps_df.copy(deep=True)
+    stints_snapshot = stints_df.copy(deep=True)
+
+    enriched = enrich_laps_with_stints(
+        laps_df, stints_df, on_unmatched="allow_incomplete"
+    )
+
+    # Inputs untouched.
+    pd.testing.assert_frame_equal(laps_df, laps_snapshot)
+    pd.testing.assert_frame_equal(stints_df, stints_snapshot)
+
+    # Row count, row order, index, and column order preserved.
+    assert len(enriched) == len(laps_df)
+    assert enriched.index.equals(laps_df.index)
+    assert list(enriched.columns) == [
+        *laps_df.columns.tolist(),
+        "stint_number",
+        "compound",
+        "tyre_age_at_start",
+        "tyre_age_on_lap",
+    ]
+
+    # Nullable Int64 used when unmatched incomplete rows are present.
+    assert str(enriched["stint_number"].dtype) == "Int64"
+    assert str(enriched["tyre_age_at_start"].dtype) == "Int64"
+    assert str(enriched["tyre_age_on_lap"].dtype) == "Int64"
+
+    # Unmatched incomplete lap keeps missing stint fields.
+    for col in ("stint_number", "compound", "tyre_age_at_start", "tyre_age_on_lap"):
+        assert pd.isna(enriched.loc["l_ret", col])
+
+    # Matched laps remain accurately populated.
+    assert enriched.loc["l_c", "stint_number"] == 2
+    assert enriched.loc["l_c", "compound"] == "HARD"
+    assert enriched.loc["l_c", "tyre_age_at_start"] == 0
+    assert enriched.loc["l_c", "tyre_age_on_lap"] == 0
+    assert enriched.loc["l_a", "tyre_age_on_lap"] == 1
+    assert enriched.loc["l_e", "stint_number"] == 1
+    assert enriched.loc["l_e", "compound"] == "SOFT"
+    assert enriched.loc["l_e", "tyre_age_on_lap"] == 2
+
+
+def test_enrich_laps_with_stints_allow_incomplete_handles_multiple_unmatched_laps() -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    extra = pd.DataFrame(
+        {
+            "session_key": [9472, 9472],
+            "driver_number": [2, 1],
+            "lap_number": [29, 58],
+            "lap_duration": [np.nan, np.nan],
+            "has_pit_stop": [False, False],
+        },
+        index=pd.Index(["l_r1", "l_r2"], name="row_id"),
+    )
+    laps_df = pd.concat([laps_df, extra])
+    stints_df = _make_stints_df()
+
+    enriched = enrich_laps_with_stints(
+        laps_df, stints_df, on_unmatched="allow_incomplete"
+    )
+    assert len(enriched) == len(laps_df)
+    assert int(enriched["stint_number"].isna().sum()) == 2
+    assert int(enriched["compound"].isna().sum()) == 2
+    assert int(enriched["tyre_age_at_start"].isna().sum()) == 2
+    assert int(enriched["tyre_age_on_lap"].isna().sum()) == 2
+
+
+def test_enrich_laps_with_stints_allow_incomplete_rejects_unmatched_complete_lap() -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    extra = pd.DataFrame(
+        {
+            "session_key": [9472],
+            "driver_number": [2],
+            "lap_number": [29],
+            "lap_duration": [99.5],
+            "has_pit_stop": [False],
+        },
+        index=pd.Index(["l_complete_unmatched"], name="row_id"),
+    )
+    laps_df = pd.concat([laps_df, extra])
+    stints_df = _make_stints_df()
+
+    with pytest.raises(ValueError, match="non-null lap_duration"):
+        enrich_laps_with_stints(laps_df, stints_df, on_unmatched="allow_incomplete")
+
+    with pytest.raises(ValueError, match="no matching stint"):
+        enrich_laps_with_stints(laps_df, stints_df, on_unmatched="raise")
+
+
+def test_enrich_laps_with_stints_matched_incomplete_lap_gets_stint_fields() -> None:
+    laps_df = _make_stint_enrichment_laps_df().copy()
+    laps_df.loc["l_a", "lap_duration"] = np.nan  # Still matches Driver 2 stint 2.
+    stints_df = _make_stints_df()
+
+    enriched = enrich_laps_with_stints(
+        laps_df, stints_df, on_unmatched="allow_incomplete"
+    )
+    assert pd.isna(enriched.loc["l_a", "lap_duration"])
+    assert enriched.loc["l_a", "stint_number"] == 2
+    assert enriched.loc["l_a", "compound"] == "HARD"
+    assert enriched.loc["l_a", "tyre_age_at_start"] == 0
+    assert enriched.loc["l_a", "tyre_age_on_lap"] == 1
+    assert enriched["stint_number"].dtype == "int64"
+
+
+def test_enrich_laps_with_stints_allow_incomplete_requires_lap_duration_column() -> None:
+    laps_df = _make_stint_enrichment_laps_df().drop(columns=["lap_duration"])
+    extra = pd.DataFrame(
+        {
+            "session_key": [9472],
+            "driver_number": [2],
+            "lap_number": [29],
+            "has_pit_stop": [False],
+        },
+        index=pd.Index(["l_ret"], name="row_id"),
+    )
+    laps_df = pd.concat([laps_df, extra])
+    stints_df = _make_stints_df()
+
+    with pytest.raises(ValueError, match="missing the 'lap_duration' column"):
+        enrich_laps_with_stints(laps_df, stints_df, on_unmatched="allow_incomplete")
+
+
+def test_enrich_laps_with_stints_allow_incomplete_with_empty_stints_df() -> None:
+    incomplete_laps = pd.DataFrame(
+        {
+            "session_key": [9472, 9472],
+            "driver_number": [1, 2],
+            "lap_number": [1, 1],
+            "lap_duration": [np.nan, np.nan],
+        },
+        index=pd.Index(["a", "b"], name="row_id"),
+    )
+
+    with pytest.raises(ValueError, match="stints_df is empty"):
+        enrich_laps_with_stints(incomplete_laps, pd.DataFrame())
+
+    enriched = enrich_laps_with_stints(
+        incomplete_laps, pd.DataFrame(), on_unmatched="allow_incomplete"
+    )
+    assert len(enriched) == 2
+    assert enriched.index.equals(incomplete_laps.index)
+    assert str(enriched["stint_number"].dtype) == "Int64"
+    assert int(enriched["stint_number"].isna().sum()) == 2
+    assert int(enriched["compound"].isna().sum()) == 2
+
+    mixed_laps = incomplete_laps.copy()
+    mixed_laps.loc["a", "lap_duration"] = 95.0
+    with pytest.raises(ValueError, match="non-null lap_duration"):
+        enrich_laps_with_stints(
+            mixed_laps, pd.DataFrame(), on_unmatched="allow_incomplete"
+        )
+
+
+@pytest.mark.parametrize("bad_policy", ["warn", "ignore", "", "ALLOW_INCOMPLETE"])
+def test_enrich_laps_with_stints_rejects_invalid_on_unmatched_policy(
+    bad_policy: str,
+) -> None:
+    laps_df = _make_stint_enrichment_laps_df()
+    stints_df = _make_stints_df()
+
+    with pytest.raises(ValueError, match="Invalid on_unmatched policy"):
+        enrich_laps_with_stints(
+            laps_df,
+            stints_df,
+            on_unmatched=bad_policy,  # type: ignore[arg-type]
+        )

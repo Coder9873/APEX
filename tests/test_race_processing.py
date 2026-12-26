@@ -244,3 +244,51 @@ def test_unmatched_pit_record_raises_and_writes_no_output(
     assert process_race.main(["--config", str(cfg_path)]) == 1
     out_path = tmp_path / "data" / "processed" / "2025" / "7004" / "race_laps_enriched.parquet"
     assert not out_path.exists()
+
+
+def test_unmatched_incomplete_stint_lap_policy_default_strict_and_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    laps, pit, stints = _make_synthetic_raw_tables(session_key=7005)
+    # Add an incomplete lap past driver 2's final stint boundary (lap_end=3).
+    retirement_lap = pd.DataFrame(
+        {
+            "session_key": pd.Series([7005], dtype="int64"),
+            "driver_number": pd.Series([2], dtype="int64"),
+            "lap_number": pd.Series([4], dtype="int64"),
+            "lap_duration": [np.nan],
+            "duration_sector_1": [np.nan],
+            "duration_sector_2": [np.nan],
+            "duration_sector_3": [np.nan],
+            "is_pit_out_lap": [False],
+        }
+    )
+    laps_with_dnf = pd.concat([laps, retirement_lap], ignore_index=True)
+    _write_raw_session(tmp_path, 2025, 7005, laps_with_dnf, pit, stints)
+    cfg_path = _write_config_yaml(tmp_path / "race.yaml", season=2025, session_key=7005)
+    monkeypatch.setattr(process_race, "PROJECT_ROOT", tmp_path)
+
+    out_path = tmp_path / "data" / "processed" / "2025" / "7005" / "race_laps_enriched.parquet"
+
+    # Default policy remains strict and writes no output.
+    assert process_race.main(["--config", str(cfg_path)]) == 1
+    assert not out_path.exists()
+
+    # Explicit opt-in allows the incomplete unmatched lap and preserves row count.
+    assert (
+        process_race.main(
+            ["--config", str(cfg_path), "--on-unmatched-stint", "allow_incomplete"]
+        )
+        == 0
+    )
+    assert out_path.exists()
+    enriched = pd.read_parquet(out_path)
+    assert len(enriched) == len(laps_with_dnf)
+    last_row = enriched.iloc[-1]
+    assert int(last_row["driver_number"]) == 2
+    assert int(last_row["lap_number"]) == 4
+    assert pd.isna(last_row["lap_duration"])
+    for col in ("stint_number", "compound", "tyre_age_at_start", "tyre_age_on_lap"):
+        assert pd.isna(last_row[col])
+    assert int(enriched["stint_number"].isna().sum()) == 1

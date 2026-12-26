@@ -393,9 +393,63 @@ def _validate_stint_ranges_no_overlap(stints_df: pd.DataFrame) -> None:
             prev_stint = curr_stint
 
 
+STINT_UNMATCHED_POLICIES: tuple[str, ...] = ("raise", "allow_incomplete")
+
+
+def _format_lap_key_sample(
+    laps_df: pd.DataFrame,
+    positions: np.ndarray,
+    limit: int = 5,
+) -> list[tuple[int, int, int]]:
+    """Return up to ``limit`` (session_key, driver_number, lap_number) tuples."""
+    return [
+        tuple(int(v) for v in row)
+        for row in laps_df.iloc[positions[:limit]][list(KEY_COLUMNS)].itertuples(
+            index=False, name=None
+        )
+    ]
+
+
+def _validate_unmatched_laps_policy(
+    laps_df: pd.DataFrame,
+    unmatched_positions: np.ndarray,
+    on_unmatched: Literal["raise", "allow_incomplete"],
+) -> None:
+    """Enforce ``on_unmatched`` policy for laps with no matching stint."""
+    if len(unmatched_positions) == 0:
+        return
+
+    unmatched_sample = _format_lap_key_sample(laps_df, unmatched_positions)
+    if on_unmatched == "raise":
+        raise ValueError(
+            f"{len(unmatched_positions)} lap(s) had no matching stint for "
+            f"(session_key, driver_number, lap_number); sample: {unmatched_sample}"
+        )
+
+    if "lap_duration" not in laps_df.columns:
+        raise ValueError(
+            f"Cannot apply on_unmatched='allow_incomplete' to "
+            f"{len(unmatched_positions)} unmatched lap(s) because laps_df is "
+            f"missing the 'lap_duration' column; sample: {unmatched_sample}"
+        )
+
+    unmatched_durations = laps_df.iloc[unmatched_positions]["lap_duration"]
+    complete_mask = unmatched_durations.notna().to_numpy()
+    if complete_mask.any():
+        complete_positions = unmatched_positions[complete_mask]
+        complete_sample = _format_lap_key_sample(laps_df, complete_positions)
+        raise ValueError(
+            f"{len(complete_positions)} unmatched lap(s) have non-null lap_duration "
+            "and cannot be retained under on_unmatched='allow_incomplete'; "
+            f"sample: {complete_sample}"
+        )
+
+
 def enrich_laps_with_stints(
     laps_df: pd.DataFrame,
     stints_df: pd.DataFrame,
+    *,
+    on_unmatched: Literal["raise", "allow_incomplete"] = "raise",
 ) -> pd.DataFrame:
     """Enrich lap records with stint metadata and calculated lap-level tyre age.
 
@@ -407,21 +461,39 @@ def enrich_laps_with_stints(
     Args:
         laps_df: Lap DataFrame containing ``(session_key, driver_number,
             lap_number)`` and not already containing any stint enrichment columns.
+            When ``on_unmatched="allow_incomplete"`` and any lap is unmatched,
+            ``lap_duration`` must also be present.
         stints_df: Stint DataFrame containing ``session_key``, ``driver_number``,
             ``stint_number``, ``lap_start``, ``lap_end``, ``compound``, and
             ``tyre_age_at_start``.
+        on_unmatched: Policy for laps matching zero stints:
+            - ``"raise"`` (default): Raise ``ValueError`` for any unmatched lap.
+            - ``"allow_incomplete"``: Retain unmatched laps only if their
+              ``lap_duration`` is missing/null, leaving all four stint enrichment
+              columns missing (nullable ``Int64`` for integer columns, ``None``
+              for ``compound``). Unmatched laps with non-null ``lap_duration``
+              still raise ``ValueError``.
 
     Returns:
         A new DataFrame with original columns preserved in order, followed by
         ``stint_number``, ``compound``, ``tyre_age_at_start``, and
-        ``tyre_age_on_lap``.
+        ``tyre_age_on_lap``. When all laps match, integer enrichment columns
+        retain ``int64`` dtype; when unmatched incomplete laps are retained,
+        they use nullable ``Int64`` dtype with ``pd.NA`` for unmatched rows.
 
     Raises:
-        ValueError: If target columns already exist, required columns are
-            missing, keys contain nulls/duplicates or incompatible dtypes, stint
-            boundaries are invalid or overlapping, or any lap matches zero or
-            multiple stints.
+        ValueError: If ``on_unmatched`` is invalid, target columns already exist,
+            required columns are missing, keys contain nulls/duplicates or
+            incompatible dtypes, stint boundaries are invalid or overlapping,
+            any lap matches multiple stints, or an unmatched lap violates the
+            selected ``on_unmatched`` policy.
     """
+    if on_unmatched not in STINT_UNMATCHED_POLICIES:
+        raise ValueError(
+            f"Invalid on_unmatched policy: {on_unmatched!r}. "
+            f"Expected one of {list(STINT_UNMATCHED_POLICIES)}."
+        )
+
     existing_target_cols = [
         col for col in STINT_ENRICHMENT_COLUMNS if col in laps_df.columns
     ]
@@ -456,9 +528,26 @@ def enrich_laps_with_stints(
             enriched["tyre_age_at_start"] = pd.Series(dtype="int64")
             enriched["tyre_age_on_lap"] = pd.Series(dtype="int64")
             return enriched
-        raise ValueError(
-            f"stints_df is empty; {len(laps_df)} lap(s) have no matching stint."
+        if on_unmatched == "raise":
+            raise ValueError(
+                f"stints_df is empty; {len(laps_df)} lap(s) have no matching stint."
+            )
+        _validate_unmatched_laps_policy(
+            laps_df,
+            np.arange(len(laps_df), dtype=np.int64),
+            on_unmatched,
         )
+        enriched = laps_df.copy()
+        enriched["stint_number"] = pd.Series(pd.NA, index=laps_df.index, dtype="Int64")
+        enriched["compound"] = pd.Series(None, index=laps_df.index, dtype="object")
+        enriched["tyre_age_at_start"] = pd.Series(
+            pd.NA, index=laps_df.index, dtype="Int64"
+        )
+        enriched["tyre_age_on_lap"] = pd.Series(
+            pd.NA, index=laps_df.index, dtype="Int64"
+        )
+        expected_columns = [*laps_df.columns.tolist(), *STINT_ENRICHMENT_COLUMNS]
+        return enriched[expected_columns]
 
     missing_stint_cols = [
         col for col in STINT_REQUIRED_COLUMNS if col not in stints_df.columns
@@ -531,27 +620,12 @@ def enrich_laps_with_stints(
         laps_lookup["_orig_pos"], fill_value=0
     )
 
-    unmatched_positions = match_counts[match_counts == 0].index.to_numpy()
-    if len(unmatched_positions) > 0:
-        unmatched_sample = [
-            tuple(int(v) for v in row)
-            for row in laps_lookup.iloc[unmatched_positions[:5]][
-                list(KEY_COLUMNS)
-            ].itertuples(index=False, name=None)
-        ]
-        raise ValueError(
-            f"{len(unmatched_positions)} lap(s) had no matching stint for "
-            f"(session_key, driver_number, lap_number); sample: {unmatched_sample}"
-        )
+    unmatched_positions = match_counts[match_counts == 0].index.to_numpy(dtype=np.int64)
+    _validate_unmatched_laps_policy(laps_df, unmatched_positions, on_unmatched)
 
-    multi_positions = match_counts[match_counts > 1].index.to_numpy()
+    multi_positions = match_counts[match_counts > 1].index.to_numpy(dtype=np.int64)
     if len(multi_positions) > 0:
-        multi_sample = [
-            tuple(int(v) for v in row)
-            for row in laps_lookup.iloc[multi_positions[:5]][
-                list(KEY_COLUMNS)
-            ].itertuples(index=False, name=None)
-        ]
+        multi_sample = _format_lap_key_sample(laps_df, multi_positions)
         raise ValueError(
             f"{len(multi_positions)} lap(s) matched multiple stints for "
             f"(session_key, driver_number, lap_number); sample: {multi_sample}"
@@ -560,13 +634,50 @@ def enrich_laps_with_stints(
     matched = matched.sort_values(by="_orig_pos").reset_index(drop=True)
 
     enriched = laps_df.copy()
-    enriched["stint_number"] = matched["stint_number"].to_numpy(dtype="int64")
-    enriched["compound"] = matched["compound"].to_numpy()
-    enriched["tyre_age_at_start"] = matched["tyre_age_at_start"].to_numpy(dtype="int64")
-    enriched["tyre_age_on_lap"] = (
-        matched["tyre_age_at_start"].to_numpy(dtype="int64")
-        + (matched["lap_number"].to_numpy(dtype="int64") - matched["lap_start"].to_numpy(dtype="int64"))
-    )
+    if len(unmatched_positions) == 0:
+        enriched["stint_number"] = matched["stint_number"].to_numpy(dtype="int64")
+        enriched["compound"] = matched["compound"].to_numpy()
+        enriched["tyre_age_at_start"] = matched["tyre_age_at_start"].to_numpy(
+            dtype="int64"
+        )
+        enriched["tyre_age_on_lap"] = matched["tyre_age_at_start"].to_numpy(
+            dtype="int64"
+        ) + (
+            matched["lap_number"].to_numpy(dtype="int64")
+            - matched["lap_start"].to_numpy(dtype="int64")
+        )
+    else:
+        matched_pos = matched["_orig_pos"].to_numpy(dtype=np.int64)
+        n_rows = len(laps_df)
+
+        stint_number_arr = pd.array([pd.NA] * n_rows, dtype="Int64")
+        tyre_age_start_arr = pd.array([pd.NA] * n_rows, dtype="Int64")
+        tyre_age_lap_arr = pd.array([pd.NA] * n_rows, dtype="Int64")
+        compound_arr = np.full(n_rows, None, dtype=object)
+
+        stint_vals = matched["stint_number"].to_numpy(dtype="int64")
+        age_start_vals = matched["tyre_age_at_start"].to_numpy(dtype="int64")
+        lap_num_vals = matched["lap_number"].to_numpy(dtype="int64")
+        lap_start_vals = matched["lap_start"].to_numpy(dtype="int64")
+        age_lap_vals = age_start_vals + (lap_num_vals - lap_start_vals)
+
+        stint_number_arr[matched_pos] = stint_vals
+        tyre_age_start_arr[matched_pos] = age_start_vals
+        tyre_age_lap_arr[matched_pos] = age_lap_vals
+        compound_arr[matched_pos] = matched["compound"].to_numpy()
+
+        enriched["stint_number"] = pd.Series(
+            stint_number_arr, index=laps_df.index, dtype="Int64"
+        )
+        enriched["compound"] = pd.Series(
+            compound_arr, index=laps_df.index, dtype="object"
+        )
+        enriched["tyre_age_at_start"] = pd.Series(
+            tyre_age_start_arr, index=laps_df.index, dtype="Int64"
+        )
+        enriched["tyre_age_on_lap"] = pd.Series(
+            tyre_age_lap_arr, index=laps_df.index, dtype="Int64"
+        )
 
     expected_columns = [*laps_df.columns.tolist(), *STINT_ENRICHMENT_COLUMNS]
     return enriched[expected_columns]
