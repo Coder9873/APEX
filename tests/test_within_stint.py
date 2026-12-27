@@ -10,6 +10,7 @@ import pytest
 
 from apex.models.within_stint import (
     analyze_within_stint_performance,
+    filter_valid_stint_observations,
     plot_representative_stint_trends,
     plot_within_stint_slopes_by_compound,
     select_representative_stints,
@@ -197,3 +198,59 @@ def test_representative_selection_and_plots(tmp_path: Path) -> None:
     )
     assert slopes_png.exists() and slopes_png.stat().st_size > 0
     assert trends_png.exists() and trends_png.stat().st_size > 0
+
+
+def test_filter_valid_stint_observations_handles_nullable_int64_and_counts_exclusions() -> None:
+    # Mirrors Saudi processed output: nullable Int64 columns containing pd.NA,
+    # missing lap_duration, and valid observations that must be retained.
+    df = pd.DataFrame(
+        {
+            "driver_number": [1, 1, 1, 1, 1],
+            "stint_number": pd.array([1, 1, pd.NA, 1, 1], dtype="Int64"),
+            "compound": ["HARD", "HARD", None, "HARD", "HARD"],
+            "tyre_age_on_lap": pd.array([0, 1, pd.NA, pd.NA, 2], dtype="Int64"),
+            "lap_duration": [95.0, np.nan, np.nan, 95.5, 96.0],
+            "has_pit_stop": [False, False, False, False, False],
+            "is_pit_out_lap": [False, False, False, False, False],
+        }
+    )
+    snapshot = df.copy(deep=True)
+
+    valid_df, excl_pit_in, excl_pit_out, excl_invalid = filter_valid_stint_observations(df)
+
+    # Input untouched.
+    pd.testing.assert_frame_equal(df, snapshot)
+    # 3 invalid rows: missing lap_duration (idx 1), missing age+duration (idx 2), missing age (idx 3).
+    assert excl_pit_in == 0
+    assert excl_pit_out == 0
+    assert excl_invalid == 3
+    assert len(valid_df) == 2
+    assert excl_pit_in + excl_pit_out + excl_invalid == len(df) - len(valid_df)
+    assert valid_df["tyre_age_on_lap"].dtype == "float64"
+    assert valid_df["lap_duration"].dtype == "float64"
+    assert valid_df["tyre_age_on_lap"].tolist() == [0.0, 2.0]
+    assert valid_df["lap_duration"].tolist() == [95.0, 96.0]
+
+
+def test_filter_valid_stint_observations_ordinary_dtypes_and_pit_overlap() -> None:
+    df = pd.DataFrame(
+        {
+            "driver_number": pd.Series([1, 1, 1, 1], dtype="int64"),
+            "stint_number": pd.Series([1, 1, 1, 1], dtype="int64"),
+            "compound": ["SOFT", "SOFT", "SOFT", "SOFT"],
+            "tyre_age_on_lap": pd.Series([0, 1, 2, 3], dtype="int64"),
+            "lap_duration": pd.Series([92.0, 93.0, 94.0, -1.0], dtype="float64"),
+            "has_pit_stop": [True, False, False, False],
+            "is_pit_out_lap": [True, True, False, False],  # row 0 overlaps; counted once as pit-in
+        }
+    )
+
+    valid_df, excl_pit_in, excl_pit_out, excl_invalid = filter_valid_stint_observations(df)
+    assert excl_pit_in == 1
+    assert excl_pit_out == 1
+    assert excl_invalid == 1
+    assert len(valid_df) == 1
+    assert excl_pit_in + excl_pit_out + excl_invalid == len(df) - len(valid_df)
+    assert valid_df["tyre_age_on_lap"].dtype == "float64"
+    assert valid_df["lap_duration"].dtype == "float64"
+    assert valid_df["lap_duration"].tolist() == [94.0]

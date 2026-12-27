@@ -1,0 +1,7 @@
+season: 2024
+event_name: "Saudi Arabian Grand Prix"
+session_type: "Race"
+session_key: 9480
+meeting_key: 1230
+raw_data_dir: "data/raw/2024/9480"
+processed_data_dir: "data/processed/2024/9480"

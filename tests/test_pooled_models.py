@@ -352,3 +352,71 @@ def test_cluster_robust_se_matches_manual_cr1_on_noisy_multi_cluster_data() -> N
         fit_a.coefficients["term"] == "intercept"
     ].iloc[0]
     assert intercept_row["cluster_se"] > intercept_row["classical_se"]
+
+
+def test_prepare_pooled_modelling_dataset_handles_nullable_int64_and_reconciles_exclusions() -> None:
+    # Reproduce Saudi-style nullable Int64 columns containing pd.NA across
+    # stint_number, tyre_age_on_lap, driver_number, and lap_number.
+    df = pd.DataFrame(
+        {
+            "driver_number": pd.array([1, 1, 2, 10, 18, 3, 4, pd.NA, 5], dtype="Int64"),
+            "stint_number": pd.array([1, 1, 1, pd.NA, pd.NA, pd.NA, 1, 1, 1], dtype="Int64"),
+            "lap_number": pd.array([1, 2, 1, 2, 6, 3, 4, 5, pd.NA], dtype="Int64"),
+            "lap_duration": [95.0, 95.5, 96.0, np.nan, np.nan, 95.2, 95.8, 96.1, 96.2],
+            "compound": ["HARD", "HARD", "MEDIUM", None, None, "SOFT", "HARD", "HARD", "HARD"],
+            "tyre_age_on_lap": pd.array([0, 1, 0, pd.NA, pd.NA, 2, pd.NA, 3, 4], dtype="Int64"),
+            "has_pit_stop": [False] * 9,
+            "is_pit_out_lap": [False] * 9,
+        }
+    )
+    snapshot = df.copy(deep=True)
+
+    prepared = prepare_pooled_modelling_dataset(df)
+
+    # Input DataFrame remains completely untouched.
+    pd.testing.assert_frame_equal(df, snapshot)
+
+    rep = prepared.report
+    # Sequential mutually exclusive exclusion counts:
+    # - excluded_invalid_values (Step 3): rows with missing lap_duration/tyre_age
+    #   -> (driver=10, lap=2), (driver=18, lap=6), (driver=4, lap=4) = 3
+    # - excluded_missing_identifiers (Step 4): rows with valid timing/age but missing IDs
+    #   -> (driver=3, stint=<NA>), (driver=<NA>, lap=5), (driver=5, lap=<NA>) = 3
+    # - retained valid rows: (driver=1, lap=1), (driver=1, lap=2), (driver=2, lap=1) = 3
+    assert rep.original_rows == 9
+    assert rep.excluded_pit_in == 0
+    assert rep.excluded_pit_out == 0
+    assert rep.excluded_invalid_values == 3
+    assert rep.excluded_missing_identifiers == 3
+    assert rep.total_excluded == 6
+    assert rep.final_rows == 3
+    assert (
+        rep.excluded_pit_in
+        + rep.excluded_pit_out
+        + rep.excluded_invalid_values
+        + rep.excluded_missing_identifiers
+        == rep.total_excluded
+        == rep.original_rows - rep.final_rows
+    )
+
+    out = prepared.data
+    assert out["driver_number"].dtype == "int64"
+    assert out["stint_number"].dtype == "int64"
+    assert out["lap_number"].dtype == "int64"
+    assert out["tyre_age_on_lap"].dtype == "float64"
+    assert out["lap_duration"].dtype == "float64"
+    assert out["is_lap_one"].dtype == "int64"
+    for col in ("driver_number", "stint_number", "lap_number", "compound", "tyre_age_on_lap", "lap_duration"):
+        assert not out[col].isna().any()
+
+
+def test_prepare_pooled_modelling_dataset_ordinary_dtypes_unchanged() -> None:
+    df = _make_pooled_synthetic_laps()
+    prepared = prepare_pooled_modelling_dataset(df)
+    rep = prepared.report
+    assert rep.total_excluded == rep.original_rows - rep.final_rows == 0
+    assert prepared.data["driver_number"].dtype == "int64"
+    assert prepared.data["stint_number"].dtype == "int64"
+    assert prepared.data["lap_number"].dtype == "int64"
+    assert prepared.data["tyre_age_on_lap"].dtype == "float64"
+    assert prepared.data["lap_duration"].dtype == "float64"

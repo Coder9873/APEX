@@ -95,31 +95,47 @@ def prepare_pooled_modelling_dataset(
     )
 
     # Step 4: Require complete, finite identifier fields (driver, stint, lap, compound).
-    numeric_driver = pd.to_numeric(valid_df["driver_number"], errors="coerce")
-    numeric_stint = pd.to_numeric(valid_df["stint_number"], errors="coerce")
-    numeric_lap = pd.to_numeric(valid_df["lap_number"], errors="coerce")
+    # Convert to NumPy float64 with explicit NaN sentinel so nullable pandas
+    # Int64 columns containing pd.NA never produce nullable boolean masks that
+    # undercount excluded rows under (~mask).sum().
+    numeric_driver = pd.to_numeric(valid_df["driver_number"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    numeric_stint = pd.to_numeric(valid_df["stint_number"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    numeric_lap = pd.to_numeric(valid_df["lap_number"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
     clean_compound = valid_df["compound"].astype("string").str.strip().str.upper()
+    compound_valid = (
+        (clean_compound.notna() & (clean_compound != ""))
+        .fillna(False)
+        .to_numpy(dtype=bool)
+    )
 
     id_valid_mask = (
         np.isfinite(numeric_driver)
         & np.isfinite(numeric_stint)
         & np.isfinite(numeric_lap)
         & (numeric_lap >= 1)
-        & clean_compound.notna()
-        & (clean_compound != "")
+        & compound_valid
     )
     excluded_missing_ids = int((~id_valid_mask).sum())
 
-    common_df = valid_df.loc[id_valid_mask].copy()
+    common_df = valid_df.iloc[id_valid_mask].copy()
     if common_df.empty:
         raise ValueError(
             "No complete-case observations remain after exclusions; cannot fit Models A-D."
         )
 
-    common_df["driver_number"] = numeric_driver.loc[id_valid_mask].astype("int64")
-    common_df["stint_number"] = numeric_stint.loc[id_valid_mask].astype("int64")
-    common_df["lap_number"] = numeric_lap.loc[id_valid_mask].astype("int64")
-    common_df["compound"] = clean_compound.loc[id_valid_mask].astype("object")
+    common_df["driver_number"] = numeric_driver[id_valid_mask].astype("int64")
+    common_df["stint_number"] = numeric_stint[id_valid_mask].astype("int64")
+    common_df["lap_number"] = numeric_lap[id_valid_mask].astype("int64")
+    common_df["compound"] = clean_compound.iloc[id_valid_mask].astype("object")
     common_df["is_lap_one"] = (common_df["lap_number"] == 1).astype("int64")
     common_df = common_df.sort_values(
         by=["driver_number", "lap_number"]
@@ -151,6 +167,12 @@ def prepare_pooled_modelling_dataset(
     total_excluded = (
         excl_pit_in + excl_pit_out + excl_invalid + excluded_missing_ids
     )
+    expected_excluded = original_rows - len(common_df)
+    if total_excluded != expected_excluded:
+        raise RuntimeError(
+            f"Exclusion accounting mismatch: total_excluded={total_excluded} "
+            f"!= original_rows - final_rows ({expected_excluded})."
+        )
     report = ModellingDatasetReport(
         original_rows=original_rows,
         excluded_pit_in=excl_pit_in,

@@ -116,18 +116,26 @@ def filter_valid_stint_observations(
 
     excluded_pit_in = 0
     if exclude_pit_laps and "has_pit_stop" in remaining.columns:
-        pit_in_mask = remaining["has_pit_stop"].fillna(False).astype(bool)
+        pit_in_mask = remaining["has_pit_stop"].fillna(False).astype(bool).to_numpy(dtype=bool)
         excluded_pit_in = int(pit_in_mask.sum())
-        remaining = remaining.loc[~pit_in_mask]
+        remaining = remaining.iloc[~pit_in_mask]
 
     excluded_pit_out = 0
     if exclude_pit_laps and "is_pit_out_lap" in remaining.columns:
-        pit_out_mask = remaining["is_pit_out_lap"].fillna(False).astype(bool)
+        pit_out_mask = remaining["is_pit_out_lap"].fillna(False).astype(bool).to_numpy(dtype=bool)
         excluded_pit_out = int(pit_out_mask.sum())
-        remaining = remaining.loc[~pit_out_mask]
+        remaining = remaining.iloc[~pit_out_mask]
 
-    numeric_age = pd.to_numeric(remaining["tyre_age_on_lap"], errors="coerce")
-    numeric_duration = pd.to_numeric(remaining["lap_duration"], errors="coerce")
+    # Convert to NumPy float64 with explicit NaN sentinel so nullable pandas
+    # dtypes (e.g. Int64 containing pd.NA) never produce nullable boolean masks.
+    numeric_age = pd.to_numeric(remaining["tyre_age_on_lap"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    numeric_duration = pd.to_numeric(remaining["lap_duration"], errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
 
     valid_mask = (
         np.isfinite(numeric_age)
@@ -137,9 +145,9 @@ def filter_valid_stint_observations(
     )
     excluded_invalid = int((~valid_mask).sum())
 
-    valid_df = remaining.loc[valid_mask].copy()
-    valid_df["tyre_age_on_lap"] = numeric_age.loc[valid_mask].astype("float64")
-    valid_df["lap_duration"] = numeric_duration.loc[valid_mask].astype("float64")
+    valid_df = remaining.iloc[valid_mask].copy()
+    valid_df["tyre_age_on_lap"] = numeric_age[valid_mask]
+    valid_df["lap_duration"] = numeric_duration[valid_mask]
 
     return valid_df, excluded_pit_in, excluded_pit_out, excluded_invalid
 
