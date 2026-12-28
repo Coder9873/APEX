@@ -29,10 +29,15 @@ from apex.models.pooled_models import (
     PreparedModellingDataset,
     fit_ols_with_cluster_se,
 )
-from apex.models.within_stint import COMPOUND_COLORS
+from apex.models.within_stint import (
+    COMPOUND_COLORS,
+    STINT_CLUSTER_KEY_COLUMNS,
+    validate_session_key_column,
+)
 from apex.models.within_stint_diagnostics import DEFAULT_RACE_SEGMENTS
 
 REQUIRED_RESIDUAL_COLUMNS: tuple[str, ...] = (
+    "session_key",
     "driver_number",
     "stint_number",
     "lap_number",
@@ -191,6 +196,7 @@ def build_residual_frame(
 ) -> pd.DataFrame:
     """Return an immutable copy of ``data`` augmented with validated fitted and residual arrays."""
     _validate_dataframe_columns(data, REQUIRED_RESIDUAL_COLUMNS, allow_empty=True)
+    validate_session_key_column(data, require_non_null=True, context="Input DataFrame")
 
     fitted_arr = np.asarray(fitted_values, dtype=float)
     res_arr = np.asarray(residuals, dtype=float)
@@ -203,6 +209,8 @@ def build_residual_frame(
         )
 
     out = data.copy()
+    if not out.empty:
+        out["session_key"] = pd.to_numeric(out["session_key"], errors="raise").astype("int64")
     out["lap_duration"] = pd.to_numeric(out["lap_duration"], errors="coerce").astype(float)
     out["tyre_age_on_lap"] = pd.to_numeric(out["tyre_age_on_lap"], errors="coerce").astype(float)
     out["lap_number"] = pd.to_numeric(out["lap_number"], errors="coerce")
@@ -381,8 +389,8 @@ def analyze_residual_distribution(
         flagged_df["flag_iqr"] = flag_iqr[flag_any]
         flagged_df["flag_reasons"] = [r for r, keep in zip(reasons, flag_any) if keep]
         flagged_df = flagged_df.sort_values(
-            by=["abs_residual", "driver_number", "lap_number"],
-            ascending=[False, True, True],
+            by=["abs_residual", "session_key", "driver_number", "lap_number"],
+            ascending=[False, True, True, True],
         ).reset_index(drop=True)
     else:
         flagged_df = pd.DataFrame(columns=empty_flagged_cols)
@@ -728,9 +736,10 @@ def analyze_residuals_vs_lap_number(
     """Investigate remaining patterns across race lap progression without causal claims."""
     _validate_dataframe_columns(
         residuals_df,
-        ("driver_number", "stint_number", "lap_number", "residual"),
+        (*STINT_CLUSTER_KEY_COLUMNS, "lap_number", "residual"),
         allow_empty=True,
     )
+    validate_session_key_column(residuals_df, require_non_null=True, context="Input DataFrame")
 
     lap_cols = [
         "lap_number",
@@ -752,7 +761,7 @@ def analyze_residuals_vs_lap_number(
         "mae",
     ]
 
-    work = residuals_df[["driver_number", "stint_number", "lap_number", "residual"]].copy()
+    work = residuals_df[[*STINT_CLUSTER_KEY_COLUMNS, "lap_number", "residual"]].copy()
     work["lap_number"] = pd.to_numeric(work["lap_number"], errors="coerce")
     work["residual"] = pd.to_numeric(work["residual"], errors="coerce")
     work = work.loc[np.isfinite(work["lap_number"]) & np.isfinite(work["residual"])].copy()
@@ -815,10 +824,10 @@ def analyze_residuals_vs_lap_number(
             }
         )
 
-    # Consecutive within-stint lag-1 pairs (delta lap_number == 1).
-    sorted_w = work.sort_values(by=["driver_number", "stint_number", "lap_number"]).copy()
-    sorted_w["prev_lap"] = sorted_w.groupby(["driver_number", "stint_number"])["lap_number"].shift(1)
-    sorted_w["prev_res"] = sorted_w.groupby(["driver_number", "stint_number"])["residual"].shift(1)
+    # Consecutive within-stint lag-1 pairs (delta lap_number == 1) strictly within each session.
+    sorted_w = work.sort_values(by=[*STINT_CLUSTER_KEY_COLUMNS, "lap_number"]).copy()
+    sorted_w["prev_lap"] = sorted_w.groupby(list(STINT_CLUSTER_KEY_COLUMNS))["lap_number"].shift(1)
+    sorted_w["prev_res"] = sorted_w.groupby(list(STINT_CLUSTER_KEY_COLUMNS))["residual"].shift(1)
     consec = sorted_w.loc[
         (sorted_w["lap_number"] - sorted_w["prev_lap"] == 1.0)
         & np.isfinite(sorted_w["prev_res"])

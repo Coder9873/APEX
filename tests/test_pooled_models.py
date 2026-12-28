@@ -57,6 +57,7 @@ def _make_pooled_synthetic_laps() -> pd.DataFrame:
                 )
                 rows.append(
                     {
+                        "session_key": 1001,
                         "driver_number": drv,
                         "stint_number": stint_num,
                         "lap_number": lap,
@@ -77,6 +78,7 @@ def test_prepare_pooled_modelling_dataset_reports_exclusions_and_preserves_input
     extra = pd.DataFrame(
         [
             {
+                "session_key": 1001,
                 "driver_number": 1,
                 "stint_number": 1,
                 "lap_number": 25,
@@ -87,6 +89,7 @@ def test_prepare_pooled_modelling_dataset_reports_exclusions_and_preserves_input
                 "is_pit_out_lap": True,  # overlaps pit-in; counted once under pit-in
             },
             {
+                "session_key": 1001,
                 "driver_number": 1,
                 "stint_number": 2,
                 "lap_number": 26,
@@ -97,6 +100,7 @@ def test_prepare_pooled_modelling_dataset_reports_exclusions_and_preserves_input
                 "is_pit_out_lap": True,
             },
             {
+                "session_key": 1001,
                 "driver_number": 2,
                 "stint_number": 2,
                 "lap_number": 27,
@@ -107,6 +111,7 @@ def test_prepare_pooled_modelling_dataset_reports_exclusions_and_preserves_input
                 "is_pit_out_lap": False,
             },
             {
+                "session_key": 1001,
                 "driver_number": 3,
                 "stint_number": 2,
                 "lap_number": 28,
@@ -281,6 +286,7 @@ def test_cluster_grouping_uses_exact_driver_stint_pairs() -> None:
         for lap in range(1, 5):
             rows.append(
                 {
+                    "session_key": 1001,
                     "driver_number": drv,
                     "stint_number": stint,
                     "lap_number": lap,
@@ -315,6 +321,7 @@ def test_cluster_robust_se_matches_manual_cr1_on_noisy_multi_cluster_data() -> N
             )
             rows.append(
                 {
+                    "session_key": 1001,
                     "driver_number": drv,
                     "stint_number": stint,
                     "lap_number": lap,
@@ -337,7 +344,9 @@ def test_cluster_robust_se_matches_manual_cr1_on_noisy_multi_cluster_data() -> N
     n_obs, n_cols = X.shape
     xtx_inv = np.linalg.inv(X.T @ X)
     meat = np.zeros((n_cols, n_cols), dtype=float)
-    groups = prepared.data.groupby(["driver_number", "stint_number"], sort=False).indices
+    groups = prepared.data.groupby(
+        ["session_key", "driver_number", "stint_number"], sort=False
+    ).indices
     for row_idx in groups.values():
         score = X[row_idx].T @ resid[row_idx]
         meat += np.outer(score, score)
@@ -359,6 +368,7 @@ def test_prepare_pooled_modelling_dataset_handles_nullable_int64_and_reconciles_
     # stint_number, tyre_age_on_lap, driver_number, and lap_number.
     df = pd.DataFrame(
         {
+            "session_key": [1001] * 9,
             "driver_number": pd.array([1, 1, 2, 10, 18, 3, 4, pd.NA, 5], dtype="Int64"),
             "stint_number": pd.array([1, 1, 1, pd.NA, pd.NA, pd.NA, 1, 1, 1], dtype="Int64"),
             "lap_number": pd.array([1, 2, 1, 2, 6, 3, 4, 5, pd.NA], dtype="Int64"),
@@ -420,3 +430,78 @@ def test_prepare_pooled_modelling_dataset_ordinary_dtypes_unchanged() -> None:
     assert prepared.data["lap_number"].dtype == "int64"
     assert prepared.data["tyre_age_on_lap"].dtype == "float64"
     assert prepared.data["lap_duration"].dtype == "float64"
+
+
+def test_cluster_grouping_separates_same_driver_stint_across_sessions() -> None:
+    rows: list[dict[str, object]] = []
+    # Exact same (driver_number, stint_number) in two distinct sessions -> 4 clusters, not 2.
+    for sess in (1001, 1002):
+        for drv, stint in ((1, 1), (1, 2)):
+            for age in range(4):
+                rows.append(
+                    {
+                        "session_key": sess,
+                        "driver_number": drv,
+                        "stint_number": stint,
+                        "lap_number": (stint - 1) * 4 + age + 1,
+                        "lap_duration": (
+                            94.0
+                            + (0.12 if sess == 1001 else 0.08) * age
+                            + (2.0 if sess == 1001 else 0.0)
+                        ),
+                        "compound": "HARD",
+                        "tyre_age_on_lap": age,
+                    }
+                )
+    df = pd.DataFrame(rows)
+    # Shuffle rows to verify deterministic sorting by (session_key, driver_number, lap_number).
+    shuffled = df.sample(frac=1.0, random_state=7).reset_index(drop=True)
+    prepared = prepare_pooled_modelling_dataset(shuffled)
+
+    assert prepared.report.cluster_count == 4
+    expected_order = (
+        shuffled.sort_values(by=["session_key", "driver_number", "lap_number"])
+        [["session_key", "driver_number", "lap_number"]]
+        .reset_index(drop=True)
+    )
+    pd.testing.assert_frame_equal(
+        prepared.data[["session_key", "driver_number", "lap_number"]].reset_index(drop=True),
+        expected_order,
+    )
+
+    fit_a = fit_ols_with_cluster_se(prepared, "Model A")
+    assert fit_a.cluster_diagnostics.cluster_count == 4
+    assert fit_a.cluster_diagnostics.min_cluster_size == 4
+    assert fit_a.cluster_diagnostics.max_cluster_size == 4
+    assert fit_a.cluster_diagnostics.single_stint_drivers == ()
+
+    # Verify manual CR1 SE computed on 3-tuple clusters matches exactly.
+    X, y, _ = build_model_design_matrix(prepared, "Model A")
+    beta, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+    resid = y - X @ beta
+    n_obs, n_cols = X.shape
+    xtx_inv = np.linalg.inv(X.T @ X)
+    groups = prepared.data.groupby(
+        ["session_key", "driver_number", "stint_number"], sort=False
+    ).indices
+    meat = sum(np.outer(X[idx].T @ resid[idx], X[idx].T @ resid[idx]) for idx in groups.values())
+    mult = (4 / 3) * ((n_obs - 1) / (n_obs - n_cols))
+    manual_se = np.sqrt(np.maximum(np.diag(mult * (xtx_inv @ meat @ xtx_inv)), 0.0))
+    assert np.all(manual_se > 0.0)
+    assert np.allclose(fit_a.coefficients["cluster_se"].to_numpy(), manual_se)
+
+
+def test_prepare_pooled_modelling_dataset_rejects_missing_or_invalid_session_key() -> None:
+    df = _make_pooled_synthetic_laps()
+    with pytest.raises(ValueError, match="session_key"):
+        prepare_pooled_modelling_dataset(df.drop(columns=["session_key"]))
+
+    bad_null = df.copy()
+    bad_null.loc[0, "session_key"] = pd.NA
+    with pytest.raises(ValueError, match="session_key"):
+        prepare_pooled_modelling_dataset(bad_null)
+
+    bad_zero = df.copy()
+    bad_zero.loc[0, "session_key"] = 0
+    with pytest.raises(ValueError, match="session_key"):
+        prepare_pooled_modelling_dataset(bad_zero)

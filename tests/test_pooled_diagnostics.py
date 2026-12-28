@@ -73,6 +73,7 @@ def _make_noisy_multi_driver_dataset(*, seed: int = 123, n_drivers: int = 5) -> 
                 )
                 rows.append(
                     {
+                        "session_key": 1001,
                         "driver_number": drv,
                         "stint_number": stint_num,
                         "lap_number": lap,
@@ -448,3 +449,28 @@ def test_lap_one_sensitivity_analysis_preserves_original_and_plots(tmp_path: Pat
     plot_path = plot_lap_one_sensitivity_coefficients(sens, tmp_path / "lap1_sens.png")
     assert plot_path.exists()
     assert plot_path.stat().st_size > 0
+
+
+def test_pooled_diagnostics_uses_session_aware_cluster_keys() -> None:
+    df_a = _make_noisy_multi_driver_dataset(n_drivers=4, seed=14)
+    df_b = _make_noisy_multi_driver_dataset(n_drivers=4, seed=28)
+    df_b["session_key"] = 1002
+    combined = pd.concat([df_a, df_b], ignore_index=True)
+
+    prepared = prepare_pooled_modelling_dataset(combined)
+    fit = fit_ols_with_cluster_se(prepared, "Model D")
+    rob = compare_model_d_clustering(prepared, fit, run_wild_bootstrap=False)
+
+    ds_rows = rob.comparison_table.loc[
+        rob.comparison_table["covariance_type"] == "driver_stint_cr1"
+    ]
+    # 4 drivers x 3 stints x 2 sessions = 24 clusters (not 12).
+    assert (ds_rows["cluster_count"] == 24).all()
+    assert (ds_rows["grouping_variable"] == "session_key,driver_number,stint_number").all()
+
+    infl = compute_influence_diagnostics(prepared, fit)
+    assert "session_key" in infl.all_observations.columns
+    assert set(infl.all_observations["session_key"]) == {1001, 1002}
+
+    sens = run_lap_one_sensitivity_analysis(prepared, fit)
+    assert sens.no_lap1_fit.cluster_diagnostics.cluster_count == 24

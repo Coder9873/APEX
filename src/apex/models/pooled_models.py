@@ -9,7 +9,11 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from apex.models.within_stint import filter_valid_stint_observations
+from apex.models.within_stint import (
+    STINT_CLUSTER_KEY_COLUMNS,
+    filter_valid_stint_observations,
+    validate_session_key_column,
+)
 
 ModelName = Literal["Model A", "Model B", "Model C", "Model D"]
 
@@ -23,6 +27,7 @@ MODEL_DESCRIPTIONS: dict[ModelName, str] = {
 }
 
 REQUIRED_POOLED_COLUMNS: tuple[str, ...] = (
+    "session_key",
     "driver_number",
     "stint_number",
     "lap_number",
@@ -88,6 +93,8 @@ def prepare_pooled_modelling_dataset(
     if original_rows == 0:
         raise ValueError("Input DataFrame is empty; cannot prepare modelling dataset.")
 
+    validate_session_key_column(df, require_non_null=True, context="Input DataFrame")
+
     # Step 1-3: Exclude pit-in, pit-out, and invalid numeric timing/age rows.
     valid_df, excl_pit_in, excl_pit_out, excl_invalid = filter_valid_stint_observations(
         df,
@@ -132,13 +139,16 @@ def prepare_pooled_modelling_dataset(
             "No complete-case observations remain after exclusions; cannot fit Models A-D."
         )
 
+    common_df["session_key"] = pd.to_numeric(
+        common_df["session_key"], errors="raise"
+    ).astype("int64")
     common_df["driver_number"] = numeric_driver[id_valid_mask].astype("int64")
     common_df["stint_number"] = numeric_stint[id_valid_mask].astype("int64")
     common_df["lap_number"] = numeric_lap[id_valid_mask].astype("int64")
     common_df["compound"] = clean_compound.iloc[id_valid_mask].astype("object")
     common_df["is_lap_one"] = (common_df["lap_number"] == 1).astype("int64")
     common_df = common_df.sort_values(
-        by=["driver_number", "lap_number"]
+        by=["session_key", "driver_number", "lap_number"]
     ).reset_index(drop=True)
 
     compounds = tuple(sorted(common_df["compound"].unique().tolist()))
@@ -183,7 +193,7 @@ def prepare_pooled_modelling_dataset(
         final_rows=len(common_df),
         driver_count=len(drivers),
         cluster_count=int(
-            common_df.groupby(["driver_number", "stint_number"], sort=False).ngroups
+            common_df.groupby(list(STINT_CLUSTER_KEY_COLUMNS), sort=False).ngroups
         ),
         compounds=compounds,
         reference_compound=resolved_ref_compound,
@@ -351,8 +361,9 @@ def compute_cluster_diagnostics(
     feature_names: list[str],
     min_recommended_clusters: int = 30,
 ) -> ClusterDiagnostics:
-    """Assess whether driver-stint cluster-robust covariance inference is reliable."""
-    cluster_sizes = df.groupby(["driver_number", "stint_number"], sort=False).size()
+    """Assess whether session-driver-stint cluster-robust covariance inference is reliable."""
+    validate_session_key_column(df, require_non_null=True, context="Cluster diagnostics DataFrame")
+    cluster_sizes = df.groupby(list(STINT_CLUSTER_KEY_COLUMNS), sort=False).size()
     cluster_count = int(len(cluster_sizes))
     min_size = int(cluster_sizes.min()) if cluster_count > 0 else 0
     median_size = float(cluster_sizes.median()) if cluster_count > 0 else 0.0
@@ -366,7 +377,11 @@ def compute_cluster_diagnostics(
     else:
         cr1_multiplier = float("nan")
 
-    stints_per_driver = df.groupby("driver_number")["stint_number"].nunique()
+    stints_per_driver = (
+        df.drop_duplicates(subset=list(STINT_CLUSTER_KEY_COLUMNS))
+        .groupby("driver_number", sort=False)
+        .size()
+    )
     single_stint_drivers = tuple(
         sorted(int(d) for d in stints_per_driver[stints_per_driver <= 1].index.tolist())
     )
@@ -539,8 +554,11 @@ def fit_ols_with_cluster_se(
         )
 
     n_obs, n_cols = X.shape
+    validate_session_key_column(
+        prepared.data, require_non_null=True, context="Prepared modelling DataFrame"
+    )
     cluster_groups = prepared.data.groupby(
-        ["driver_number", "stint_number"], sort=False
+        list(STINT_CLUSTER_KEY_COLUMNS), sort=False
     ).indices
     n_clusters = len(cluster_groups)
 

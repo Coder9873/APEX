@@ -30,7 +30,7 @@ from apex.models.pooled_models import (
     prepare_pooled_modelling_dataset,
 )
 from apex.models.slope_uncertainty import compute_compound_tyre_age_slopes
-from apex.models.within_stint import COMPOUND_COLORS
+from apex.models.within_stint import COMPOUND_COLORS, STINT_CLUSTER_KEY_COLUMNS
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +343,7 @@ def run_leave_one_driver_out_sensitivity(
             "n_observations": int(len(sub_df)),
             "remaining_drivers": int(len(rem_drivers)),
             "driver_stint_clusters": int(
-                sub_df.groupby(["driver_number", "stint_number"], sort=False).ngroups
+                sub_df.groupby(list(STINT_CLUSTER_KEY_COLUMNS), sort=False).ngroups
             )
             if not sub_df.empty
             else 0,

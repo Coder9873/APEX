@@ -14,8 +14,10 @@ import pandas as pd
 
 from apex.models.within_stint import (
     COMPOUND_COLORS,
+    STINT_CLUSTER_KEY_COLUMNS,
     filter_valid_stint_observations,
     fit_ols_stint_trend,
+    validate_session_key_column,
 )
 
 DEFAULT_NEAR_ZERO_SLOPE_THRESHOLD = 0.01
@@ -26,6 +28,7 @@ DEFAULT_RACE_SEGMENTS: tuple[tuple[str, int, int], ...] = (
 )
 
 EXTREME_OBSERVATION_COLUMNS: tuple[str, ...] = (
+    "session_key",
     "driver_number",
     "stint_number",
     "lap_number",
@@ -55,6 +58,7 @@ class ExtremeStintReport:
     intercept_seconds: float
     r_squared: float
     observations: pd.DataFrame
+    session_key: int
 
 
 @dataclass(frozen=True)
@@ -112,8 +116,7 @@ def investigate_extreme_soft_stint(
     _validate_columns(
         stint_results,
         (
-            "driver_number",
-            "stint_number",
+            *STINT_CLUSTER_KEY_COLUMNS,
             "compound",
             "slope_seconds_per_lap",
             "intercept_seconds",
@@ -121,11 +124,13 @@ def investigate_extreme_soft_stint(
         ),
         "stint_results",
     )
+    validate_session_key_column(stint_results, require_non_null=True, context="stint_results")
     _validate_columns(
         laps_df,
-        ("driver_number", "stint_number", "lap_number", "tyre_age_on_lap", "lap_duration", "compound"),
+        (*STINT_CLUSTER_KEY_COLUMNS, "lap_number", "tyre_age_on_lap", "lap_duration", "compound"),
         "laps_df",
     )
+    validate_session_key_column(laps_df, require_non_null=True, context="laps_df")
 
     soft_stints = stint_results.loc[
         stint_results["compound"].astype(str).str.strip().str.upper() == "SOFT"
@@ -136,12 +141,14 @@ def investigate_extreme_soft_stint(
     extreme_idx = soft_stints["slope_seconds_per_lap"].idxmin()
     extreme_row = soft_stints.loc[extreme_idx]
 
+    session_key = int(extreme_row["session_key"])
     driver_number = int(extreme_row["driver_number"])
     stint_number = int(extreme_row["stint_number"])
     compound = str(extreme_row["compound"]).strip().upper()
 
     stint_mask = (
-        (laps_df["driver_number"] == driver_number)
+        (laps_df["session_key"] == session_key)
+        & (laps_df["driver_number"] == driver_number)
         & (laps_df["stint_number"] == stint_number)
     )
     stint_raw = laps_df.loc[stint_mask]
@@ -152,7 +159,7 @@ def investigate_extreme_soft_stint(
     if valid_df.empty:
         raise ValueError(
             f"No valid observations found for extreme SOFT stint "
-            f"(driver={driver_number}, stint={stint_number})."
+            f"(session={session_key}, driver={driver_number}, stint={stint_number})."
         )
 
     obs = (
@@ -160,6 +167,7 @@ def investigate_extreme_soft_stint(
         .sort_values(by="lap_number")
         .reset_index(drop=True)
     )
+    obs["session_key"] = obs["session_key"].astype("int64")
     obs["driver_number"] = obs["driver_number"].astype("int64")
     obs["stint_number"] = obs["stint_number"].astype("int64")
     obs["lap_number"] = obs["lap_number"].astype("int64")
@@ -167,6 +175,7 @@ def investigate_extreme_soft_stint(
     obs["lap_duration"] = obs["lap_duration"].astype("float64")
 
     return ExtremeStintReport(
+        session_key=session_key,
         driver_number=driver_number,
         stint_number=stint_number,
         compound=compound,
@@ -202,8 +211,7 @@ def investigate_soft_stint_slopes(
     _validate_columns(
         stint_results,
         (
-            "driver_number",
-            "stint_number",
+            *STINT_CLUSTER_KEY_COLUMNS,
             "compound",
             "lap_count",
             "min_tyre_age",
@@ -213,6 +221,7 @@ def investigate_soft_stint_slopes(
         ),
         "stint_results",
     )
+    validate_session_key_column(stint_results, require_non_null=True, context="stint_results")
 
     soft_stints = stint_results.loc[
         stint_results["compound"].astype(str).str.strip().str.upper() == "SOFT"
@@ -223,12 +232,13 @@ def investigate_soft_stint_slopes(
     if laps_df is not None and not laps_df.empty:
         _validate_columns(
             laps_df,
-            ("driver_number", "stint_number", "lap_number"),
+            (*STINT_CLUSTER_KEY_COLUMNS, "lap_number"),
             "laps_df",
         )
+        validate_session_key_column(laps_df, require_non_null=True, context="laps_df")
         valid_laps, _, _, _ = filter_valid_stint_observations(laps_df, exclude_pit_laps=True)
         lap_bounds = (
-            valid_laps.groupby(["driver_number", "stint_number"], as_index=False)
+            valid_laps.groupby(list(STINT_CLUSTER_KEY_COLUMNS), as_index=False)
             .agg(
                 min_race_lap=("lap_number", "min"),
                 max_race_lap=("lap_number", "max"),
@@ -236,13 +246,13 @@ def investigate_soft_stint_slopes(
         )
         soft_stints = soft_stints.merge(
             lap_bounds,
-            on=["driver_number", "stint_number"],
+            on=list(STINT_CLUSTER_KEY_COLUMNS),
             how="left",
         )
 
     sorted_soft = soft_stints.sort_values(
-        by=["slope_seconds_per_lap", "driver_number", "stint_number"],
-        ascending=[True, True, True],
+        by=["slope_seconds_per_lap", *STINT_CLUSTER_KEY_COLUMNS],
+        ascending=[True, True, True, True],
     ).reset_index(drop=True)
 
     slopes = sorted_soft["slope_seconds_per_lap"]
@@ -301,9 +311,10 @@ def investigate_race_progress(
     """
     _validate_columns(
         laps_df,
-        ("driver_number", "stint_number", "lap_number", "tyre_age_on_lap", "lap_duration", "compound"),
+        (*STINT_CLUSTER_KEY_COLUMNS, "lap_number", "tyre_age_on_lap", "lap_duration", "compound"),
         "laps_df",
     )
+    validate_session_key_column(laps_df, require_non_null=True, context="laps_df")
 
     valid_laps, _, _, _ = filter_valid_stint_observations(
         laps_df,
@@ -376,8 +387,8 @@ def investigate_race_progress(
         pooled_correlation = float("nan")
 
     stint_corr_rows: list[dict[str, object]] = []
-    for (driver_num, stint_num), group in working.groupby(
-        ["driver_number", "stint_number"], sort=True
+    for (session_id, driver_num, stint_num), group in working.groupby(
+        list(STINT_CLUSTER_KEY_COLUMNS), sort=True
     ):
         if group["lap_number"].nunique() >= 2 and group["tyre_age_on_lap"].nunique() >= 2:
             corr_val = float(group["lap_number"].corr(group["tyre_age_on_lap"]))
@@ -385,6 +396,7 @@ def investigate_race_progress(
             corr_val = float("nan")
         stint_corr_rows.append(
             {
+                "session_key": int(session_id),
                 "driver_number": int(driver_num),
                 "stint_number": int(stint_num),
                 "compound": str(group["compound"].iloc[0]),
@@ -493,10 +505,12 @@ def plot_most_negative_soft_stints(
     cmap = plt.get_cmap("tab10")
 
     for idx, stint_row in enumerate(most_negative_stints.itertuples(index=False)):
+        session_id = int(stint_row.session_key)
         driver_id = int(stint_row.driver_number)
         stint_id = int(stint_row.stint_number)
         stint_obs = valid_laps.loc[
-            (valid_laps["driver_number"] == driver_id)
+            (valid_laps["session_key"] == session_id)
+            & (valid_laps["driver_number"] == driver_id)
             & (valid_laps["stint_number"] == stint_id)
         ].sort_values(by="tyre_age_on_lap")
 

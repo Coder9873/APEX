@@ -50,6 +50,7 @@ def _make_synthetic_dataset(*, n_drivers: int = 5, seed: int = 41) -> pd.DataFra
                 )
                 rows.append(
                     {
+                        "session_key": 1001,
                         "driver_number": drv,
                         "stint_number": stint_num,
                         "lap_number": lap,
@@ -97,7 +98,9 @@ def test_lodo_driver_exclusion_counts_and_baseline_agreement() -> None:
         row = iters.loc[iters["excluded_driver"] == drv].iloc[0]
         sub = prepared.data.loc[prepared.data["driver_number"] != drv].copy()
         expected_n = len(sub)
-        expected_clusters = int(sub.groupby(["driver_number", "stint_number"]).ngroups)
+        expected_clusters = int(
+            sub.groupby(["session_key", "driver_number", "stint_number"]).ngroups
+        )
         assert row["n_observations"] == expected_n
         assert row["remaining_drivers"] == 4
         assert row["driver_stint_clusters"] == expected_clusters
@@ -209,3 +212,15 @@ def test_lodo_rejects_invalid_inputs() -> None:
     raw = _make_synthetic_dataset(n_drivers=4)
     with pytest.raises(ValueError, match="confidence_level"):
         run_leave_one_driver_out_sensitivity(raw, confidence_level=1.5)
+
+
+def test_lodo_counts_session_aware_clusters_across_two_sessions() -> None:
+    df_a = _make_synthetic_dataset(n_drivers=4, seed=12)
+    df_b = _make_synthetic_dataset(n_drivers=4, seed=34)
+    df_b["session_key"] = 1002
+    combined = pd.concat([df_a, df_b], ignore_index=True)
+
+    res = run_leave_one_driver_out_sensitivity(combined, exclude_lap_one=False)
+    # 4 drivers x 2 stints x 2 sessions = 16 baseline clusters; excluding 1 driver leaves 12.
+    assert res.baseline_row["driver_stint_clusters"] == 16
+    assert (res.iterations["driver_stint_clusters"] == 12).all()

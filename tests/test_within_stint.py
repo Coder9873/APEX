@@ -14,6 +14,7 @@ from apex.models.within_stint import (
     plot_representative_stint_trends,
     plot_within_stint_slopes_by_compound,
     select_representative_stints,
+    validate_session_key_column,
 )
 
 
@@ -22,6 +23,7 @@ def test_within_stint_positive_and_negative_slopes_exact_ols_and_immutability() 
     # Driver 2 Stint 1 (SOFT): y = 98.0 - 0.10 * age (perfect negative slope)
     df = pd.DataFrame(
         {
+            "session_key": [1001] * 10,
             "driver_number": [1, 1, 1, 1, 1, 2, 2, 2, 2, 2],
             "stint_number": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
             "compound": ["HARD"] * 5 + ["SOFT"] * 5,
@@ -60,6 +62,7 @@ def test_within_stint_positive_and_negative_slopes_exact_ols_and_immutability() 
 def test_within_stint_records_exclusions_for_insufficient_obs_and_unique_ages() -> None:
     df = pd.DataFrame(
         {
+            "session_key": [1001] * 9,
             # Stint 1: only 4 observations (< 5)
             "driver_number": [1, 1, 1, 1, 2, 2, 2, 2, 2],
             "stint_number": [1, 1, 1, 1, 1, 1, 1, 1, 1],
@@ -88,6 +91,7 @@ def test_within_stint_records_exclusions_for_insufficient_obs_and_unique_ages() 
 def test_within_stint_configurable_thresholds_allow_smaller_stints_when_lowered() -> None:
     df = pd.DataFrame(
         {
+            "session_key": [1001] * 3,
             "driver_number": [1, 1, 1],
             "stint_number": [2, 2, 2],
             "compound": ["HARD", "HARD", "HARD"],
@@ -113,6 +117,7 @@ def test_within_stint_handles_invalid_values_pit_laps_and_retains_unusual_valid_
     # - 5 valid rows: ages [1..5], including one valid unusual 160.0s lap (no IQR removal!)
     df = pd.DataFrame(
         {
+            "session_key": [1001] * 11,
             "driver_number": [1] * 11,
             "stint_number": [1] * 11,
             "compound": ["HARD"] * 11,
@@ -148,6 +153,7 @@ def test_within_stint_handles_invalid_values_pit_laps_and_retains_unusual_valid_
 def test_within_stint_validates_missing_columns_and_invalid_thresholds() -> None:
     df = pd.DataFrame(
         {
+            "session_key": [1001],
             "driver_number": [1],
             "stint_number": [1],
             "compound": ["HARD"],
@@ -173,6 +179,7 @@ def test_representative_selection_and_plots(tmp_path: Path) -> None:
         for age in range(5):
             rows.append(
                 {
+                    "session_key": 1001,
                     "driver_number": driver,
                     "stint_number": 1,
                     "compound": "HARD",
@@ -254,3 +261,67 @@ def test_filter_valid_stint_observations_ordinary_dtypes_and_pit_overlap() -> No
     assert valid_df["tyre_age_on_lap"].dtype == "float64"
     assert valid_df["lap_duration"].dtype == "float64"
     assert valid_df["lap_duration"].tolist() == [94.0]
+
+
+def test_within_stint_separates_same_driver_and_stint_across_sessions() -> None:
+    rows: list[dict[str, object]] = []
+    # Same driver (1) and stint (1) in two sessions with opposite slopes.
+    for age in range(5):
+        rows.append(
+            {
+                "session_key": 1001,
+                "driver_number": 1,
+                "stint_number": 1,
+                "compound": "HARD",
+                "tyre_age_on_lap": age,
+                "lap_duration": 95.0 + 0.20 * age,
+            }
+        )
+        rows.append(
+            {
+                "session_key": 1002,
+                "driver_number": 1,
+                "stint_number": 1,
+                "compound": "HARD",
+                "tyre_age_on_lap": age,
+                "lap_duration": 92.0 - 0.10 * age,
+            }
+        )
+    df = pd.DataFrame(rows)
+    res = analyze_within_stint_performance(df)
+    assert len(res.stint_results) == 2
+    assert res.stint_results["session_key"].tolist() == [1001, 1002]
+    assert res.stint_results.iloc[0]["slope_seconds_per_lap"] == pytest.approx(0.20)
+    assert res.stint_results.iloc[1]["slope_seconds_per_lap"] == pytest.approx(-0.10)
+
+
+@pytest.mark.parametrize(
+    "bad_values",
+    [
+        [None, 1001],
+        [pd.NA, 1001],
+        [0, 1001],
+        [-5, 1001],
+        [1001.5, 1001.0],
+        [True, False],
+        ["bad", "1001"],
+    ],
+)
+def test_validate_session_key_column_rejects_invalid_values(bad_values: list[object]) -> None:
+    df = pd.DataFrame({"session_key": bad_values})
+    with pytest.raises(ValueError, match="session_key"):
+        validate_session_key_column(df)
+
+
+def test_within_stint_rejects_missing_session_key_column() -> None:
+    df = pd.DataFrame(
+        {
+            "driver_number": [1] * 5,
+            "stint_number": [1] * 5,
+            "compound": ["HARD"] * 5,
+            "tyre_age_on_lap": [0, 1, 2, 3, 4],
+            "lap_duration": [95.0, 95.1, 95.2, 95.3, 95.4],
+        }
+    )
+    with pytest.raises(ValueError, match="session_key"):
+        analyze_within_stint_performance(df)

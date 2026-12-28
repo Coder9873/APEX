@@ -54,6 +54,7 @@ def _make_synthetic_dataset(*, n_drivers: int = 4, seed: int = 12) -> pd.DataFra
                 )
                 rows.append(
                     {
+                        "session_key": 1001,
                         "driver_number": drv,
                         "stint_number": stint_num,
                         "lap_number": lap,
@@ -109,6 +110,7 @@ def test_residual_distribution_calculations_and_outlier_flagging() -> None:
     obs = fitted + base_res
     df = pd.DataFrame(
         {
+            "session_key": np.full(n, 1001, dtype=int),
             "driver_number": np.ones(n, dtype=int),
             "stint_number": np.ones(n, dtype=int),
             "lap_number": np.arange(1, n + 1),
@@ -157,6 +159,7 @@ def test_residual_distribution_handles_nonfinite_and_empty_inputs() -> None:
 
     nonfinite_df = pd.DataFrame(
         {
+            "session_key": [1001, 1001, 1001],
             "driver_number": [1, 1, 1],
             "stint_number": [1, 1, 1],
             "lap_number": [1, 2, 3],
@@ -224,6 +227,7 @@ def test_residuals_vs_lap_number_detects_within_stint_autocorrelation() -> None:
             prev = curr
             rows.append(
                 {
+                    "session_key": 1001,
                     "driver_number": drv,
                     "stint_number": 1,
                     "lap_number": lap,
@@ -263,6 +267,34 @@ def test_empty_datasets_across_all_diagnostic_functions_and_plots(tmp_path: Path
         assert p.stat().st_size > 0
 
 
+def test_residuals_vs_lap_number_does_not_cross_session_boundaries() -> None:
+    # Session 1001 ends at lap 5 and Session 1002 begins at lap 6 for the SAME
+    # (driver_number=1, stint_number=1). The boundary pair (5 -> 6) MUST NOT be
+    # linked as a consecutive lag-1 residual pair!
+    df = pd.DataFrame(
+        {
+            "session_key": [1001, 1001, 1001, 1002, 1002, 1002],
+            "driver_number": [1, 1, 1, 1, 1, 1],
+            "stint_number": [1, 1, 1, 1, 1, 1],
+            "lap_number": [3, 4, 5, 6, 7, 8],
+            "residual": [0.1, 0.2, 0.3, -5.0, -4.9, -4.8],
+        }
+    )
+    rep = analyze_residuals_vs_lap_number(df)
+    # Only (3->4), (4->5) in session 1001 and (6->7), (7->8) in session 1002 = 4 pairs (NOT 5).
+    assert rep.diagnostics["consecutive_stint_pairs"] == 4.0
+
+    # Pure cross-session boundary only: lap 5 in session 1001, lap 6 in session 1002 -> 0 pairs.
+    boundary_only = df.iloc[[2, 3]].copy()
+    rep_boundary = analyze_residuals_vs_lap_number(boundary_only)
+    assert rep_boundary.diagnostics["consecutive_stint_pairs"] == 0.0
+    assert np.isnan(rep_boundary.diagnostics["lag1_within_stint_autocorr"])
+
+    # Missing session_key rejected explicitly.
+    with pytest.raises(ValueError, match="session_key"):
+        analyze_residuals_vs_lap_number(df.drop(columns=["session_key"]))
+
+
 def test_end_to_end_model_d_residual_diagnostics_preserves_data_and_plots(tmp_path: Path) -> None:
     raw = _make_synthetic_dataset(n_drivers=5, seed=33)
     raw_copy = raw.copy(deep=True)
@@ -297,3 +329,31 @@ def test_end_to_end_model_d_residual_diagnostics_preserves_data_and_plots(tmp_pa
     for p in paths:
         assert p.exists()
         assert p.stat().st_size > 0
+
+
+def test_residuals_vs_lap_number_does_not_cross_session_boundaries() -> None:
+    # Session 1001 ends at lap 5 and Session 1002 begins at lap 6 for the SAME
+    # (driver_number=1, stint_number=1). The boundary pair (5 -> 6) MUST NOT be
+    # linked as a consecutive lag-1 residual pair!
+    df = pd.DataFrame(
+        {
+            "session_key": [1001, 1001, 1001, 1002, 1002, 1002],
+            "driver_number": [1, 1, 1, 1, 1, 1],
+            "stint_number": [1, 1, 1, 1, 1, 1],
+            "lap_number": [3, 4, 5, 6, 7, 8],
+            "residual": [0.1, 0.2, 0.3, -5.0, -4.9, -4.8],
+        }
+    )
+    rep = analyze_residuals_vs_lap_number(df)
+    # Only (3->4), (4->5) in session 1001 and (6->7), (7->8) in session 1002 = 4 pairs (NOT 5).
+    assert rep.diagnostics["consecutive_stint_pairs"] == 4.0
+
+    # Pure cross-session boundary only: lap 5 in session 1001, lap 6 in session 1002 -> 0 pairs.
+    boundary_only = df.iloc[[2, 3]].copy()
+    rep_boundary = analyze_residuals_vs_lap_number(boundary_only)
+    assert rep_boundary.diagnostics["consecutive_stint_pairs"] == 0.0
+    assert np.isnan(rep_boundary.diagnostics["lag1_within_stint_autocorr"])
+
+    # Missing session_key rejected explicitly.
+    with pytest.raises(ValueError, match="session_key"):
+        analyze_residuals_vs_lap_number(df.drop(columns=["session_key"]))

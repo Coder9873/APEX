@@ -15,7 +15,14 @@ import pandas as pd
 DEFAULT_MIN_OBSERVATIONS = 5
 DEFAULT_MIN_DISTINCT_AGES = 3
 
+STINT_CLUSTER_KEY_COLUMNS: tuple[str, ...] = (
+    "session_key",
+    "driver_number",
+    "stint_number",
+)
+
 REQUIRED_WITHIN_STINT_COLUMNS: tuple[str, ...] = (
+    "session_key",
     "driver_number",
     "stint_number",
     "compound",
@@ -24,6 +31,7 @@ REQUIRED_WITHIN_STINT_COLUMNS: tuple[str, ...] = (
 )
 
 RESULT_COLUMNS: tuple[str, ...] = (
+    "session_key",
     "driver_number",
     "stint_number",
     "compound",
@@ -36,6 +44,7 @@ RESULT_COLUMNS: tuple[str, ...] = (
 )
 
 EXCLUSION_COLUMNS: tuple[str, ...] = (
+    "session_key",
     "driver_number",
     "stint_number",
     "compound",
@@ -75,6 +84,67 @@ def _compound_color(compound: str, fallback_idx: int = 0) -> str:
     return cmap(fallback_idx % 10)
 
 
+def validate_session_key_column(
+    df: pd.DataFrame,
+    *,
+    require_non_null: bool = True,
+    context: str = "Input DataFrame",
+) -> None:
+    """Validate that ``session_key`` exists and contains valid positive integers.
+
+    Shared validator for session-aware ``(session_key, driver_number, stint_number)``
+    grouping and cluster construction across ``apex.models``. Rejects missing
+    column, booleans, non-numeric/non-finite values, fractional values,
+    non-positive identifiers (``<= 0``), and (when ``require_non_null=True``)
+    null/missing values.
+    """
+    if "session_key" not in df.columns:
+        raise ValueError(
+            f"{context} is missing required column 'session_key' for "
+            "session-aware driver-stint identification."
+        )
+    if df.empty:
+        return
+
+    series = df["session_key"]
+    if pd.api.types.is_bool_dtype(series.dtype):
+        raise ValueError(
+            f"{context} column 'session_key' must contain positive integers, not booleans."
+        )
+
+    if require_non_null and series.isna().any():
+        missing_count = int(series.isna().sum())
+        raise ValueError(
+            f"{context} column 'session_key' contains {missing_count} missing/null value(s)."
+        )
+
+    non_null = series.dropna()
+    if non_null.empty:
+        return
+
+    if non_null.dtype == object and non_null.map(lambda v: isinstance(v, bool)).any():
+        raise ValueError(
+            f"{context} column 'session_key' must contain positive integers, not booleans."
+        )
+
+    numeric = pd.to_numeric(non_null, errors="coerce").to_numpy(
+        dtype=float,
+        na_value=np.nan,
+    )
+    if not np.all(np.isfinite(numeric)):
+        raise ValueError(
+            f"{context} column 'session_key' contains non-numeric or non-finite values."
+        )
+    if not np.all(numeric == np.floor(numeric)):
+        raise ValueError(
+            f"{context} column 'session_key' must contain integer values (no fractional part)."
+        )
+    if np.any(numeric <= 0):
+        raise ValueError(
+            f"{context} column 'session_key' values must be positive integers (>= 1)."
+        )
+
+
 def validate_within_stint_inputs(
     df: pd.DataFrame,
     *,
@@ -96,6 +166,7 @@ def validate_within_stint_inputs(
         raise ValueError(
             f"Input DataFrame is missing required column(s): {missing_cols}"
         )
+    validate_session_key_column(df, require_non_null=True, context="Input DataFrame")
 
 
 def filter_valid_stint_observations(
@@ -208,11 +279,12 @@ def analyze_within_stint_performance(
     min_distinct_ages: int = DEFAULT_MIN_DISTINCT_AGES,
     exclude_pit_laps: bool = True,
 ) -> WithinStintAnalysisResult:
-    """Estimate exploratory within-stint OLS lap-time trends by driver and stint.
+    """Estimate exploratory within-stint OLS lap-time trends by session, driver, and stint.
 
-    Observations are grouped by ``(driver_number, stint_number)``. Ineligible
-    stints are recorded with explicit reasons in ``excluded_stints`` rather than
-    being silently discarded. Neither ``df`` nor any input column is mutated.
+    Observations are grouped by ``(session_key, driver_number, stint_number)``.
+    Ineligible stints are recorded with explicit reasons in ``excluded_stints``
+    rather than being silently discarded. Neither ``df`` nor any input column is
+    mutated.
 
     Args:
         df: Stint-enriched lap DataFrame.
@@ -246,9 +318,10 @@ def analyze_within_stint_performance(
     exclusion_rows: list[dict[str, object]] = []
     eligible_frames: list[pd.DataFrame] = []
 
-    for (driver_num, stint_num), group in grouped_source.groupby(
-        ["driver_number", "stint_number"], sort=True
+    for (session_id_raw, driver_num, stint_num), group in grouped_source.groupby(
+        list(STINT_CLUSTER_KEY_COLUMNS), sort=True
     ):
+        session_id = int(session_id_raw)
         driver_id = int(driver_num)
         stint_id = int(stint_num)
         compound = _resolve_stint_compound(group)
@@ -271,6 +344,7 @@ def analyze_within_stint_performance(
         if exclusion_reason is not None:
             exclusion_rows.append(
                 {
+                    "session_key": session_id,
                     "driver_number": driver_id,
                     "stint_number": stint_id,
                     "compound": compound if compound is not None else "UNKNOWN",
@@ -297,6 +371,7 @@ def analyze_within_stint_performance(
 
         result_rows.append(
             {
+                "session_key": session_id,
                 "driver_number": driver_id,
                 "stint_number": stint_id,
                 "compound": compound,
@@ -312,7 +387,7 @@ def analyze_within_stint_performance(
 
     stint_results = (
         pd.DataFrame(result_rows, columns=list(RESULT_COLUMNS))
-        .sort_values(by=["driver_number", "stint_number"])
+        .sort_values(by=list(STINT_CLUSTER_KEY_COLUMNS))
         .reset_index(drop=True)
         if result_rows
         else pd.DataFrame(columns=list(RESULT_COLUMNS))
@@ -320,7 +395,7 @@ def analyze_within_stint_performance(
 
     excluded_stints = (
         pd.DataFrame(exclusion_rows, columns=list(EXCLUSION_COLUMNS))
-        .sort_values(by=["driver_number", "stint_number"])
+        .sort_values(by=list(STINT_CLUSTER_KEY_COLUMNS))
         .reset_index(drop=True)
         if exclusion_rows
         else pd.DataFrame(columns=list(EXCLUSION_COLUMNS))
@@ -357,9 +432,11 @@ def select_representative_stints(
         median_slope = float(group["slope_seconds_per_lap"].median())
         ranked = group.copy()
         ranked["_median_dist"] = (ranked["slope_seconds_per_lap"] - median_slope).abs()
+        sort_cols = ["_median_dist", "lap_count", *STINT_CLUSTER_KEY_COLUMNS] if "session_key" in ranked.columns else ["_median_dist", "lap_count", "driver_number", "stint_number"]
+        sort_asc = [True, False] + [True] * (len(sort_cols) - 2)
         ranked = ranked.sort_values(
-            by=["_median_dist", "lap_count", "driver_number", "stint_number"],
-            ascending=[True, False, True, True],
+            by=sort_cols,
+            ascending=sort_asc,
         )
         selected.append(ranked.head(n_per_compound).drop(columns=["_median_dist"]))
 
@@ -441,10 +518,13 @@ def plot_representative_stint_trends(
         base_color = _compound_color(comp, col_idx)
 
         for rep_idx, row in enumerate(comp_reps.itertuples(index=False)):
-            stint_obs = valid_observations.loc[
+            obs_mask = (
                 (valid_observations["driver_number"] == row.driver_number)
                 & (valid_observations["stint_number"] == row.stint_number)
-            ].sort_values(by="tyre_age_on_lap")
+            )
+            if "session_key" in valid_observations.columns and hasattr(row, "session_key"):
+                obs_mask = obs_mask & (valid_observations["session_key"] == row.session_key)
+            stint_obs = valid_observations.loc[obs_mask].sort_values(by="tyre_age_on_lap")
 
             x_obs = stint_obs["tyre_age_on_lap"].to_numpy(dtype=float)
             y_obs = stint_obs["lap_duration"].to_numpy(dtype=float)

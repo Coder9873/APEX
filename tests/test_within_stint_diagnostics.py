@@ -26,6 +26,7 @@ def _make_diagnostic_laps_df() -> pd.DataFrame:
     for idx, lap in enumerate(range(1, 7)):
         rows.append(
             {
+                "session_key": 1001,
                 "driver_number": 1,
                 "stint_number": 1,
                 "lap_number": lap,
@@ -41,6 +42,7 @@ def _make_diagnostic_laps_df() -> pd.DataFrame:
     for idx, lap in enumerate(range(1, 7)):
         rows.append(
             {
+                "session_key": 1001,
                 "driver_number": 2,
                 "stint_number": 1,
                 "lap_number": lap,
@@ -56,6 +58,7 @@ def _make_diagnostic_laps_df() -> pd.DataFrame:
     for idx, lap in enumerate(range(40, 46)):
         rows.append(
             {
+                "session_key": 1001,
                 "driver_number": 3,
                 "stint_number": 2,
                 "lap_number": lap,
@@ -71,6 +74,7 @@ def _make_diagnostic_laps_df() -> pd.DataFrame:
     for idx, lap in enumerate(range(20, 26)):
         rows.append(
             {
+                "session_key": 1001,
                 "driver_number": 1,
                 "stint_number": 2,
                 "lap_number": lap,
@@ -96,6 +100,7 @@ def test_investigate_extreme_soft_stint_identifies_most_negative_stint_and_prese
     assert analysis.stint_results.equals(results_snapshot)
     assert laps_df.equals(laps_snapshot)
 
+    assert report.session_key == 1001
     assert report.driver_number == 1
     assert report.stint_number == 1
     assert report.compound == "SOFT"
@@ -106,6 +111,7 @@ def test_investigate_extreme_soft_stint_identifies_most_negative_stint_and_prese
     assert report.min_lap_duration == pytest.approx(97.5)
     assert report.max_lap_duration == pytest.approx(100.0)
     assert list(report.observations.columns) == [
+        "session_key",
         "driver_number",
         "stint_number",
         "lap_number",
@@ -176,3 +182,27 @@ def test_diagnostic_error_handling_and_plots(tmp_path: Path) -> None:
     assert p1.exists() and p1.stat().st_size > 0
     assert p2.exists() and p2.stat().st_size > 0
     assert p3.exists() and p3.stat().st_size > 0
+
+
+def test_within_stint_diagnostics_separates_same_driver_stint_across_sessions() -> None:
+    laps_a = _make_diagnostic_laps_df()
+    laps_b = laps_a.copy()
+    laps_b["session_key"] = 1002
+    # Give session 1002 an even steeper negative SOFT stint for (driver=1, stint=1).
+    mask = (laps_b["driver_number"] == 1) & (laps_b["stint_number"] == 1)
+    laps_b.loc[mask, "lap_duration"] = 105.0 - 0.8 * laps_b.loc[mask, "tyre_age_on_lap"]
+    combined = pd.concat([laps_a, laps_b], ignore_index=True)
+
+    analysis = analyze_within_stint_performance(combined)
+    extreme = investigate_extreme_soft_stint(analysis.stint_results, combined)
+    assert extreme.session_key == 1002
+    assert extreme.driver_number == 1
+    assert extreme.stint_number == 1
+    assert extreme.lap_count == 6
+    assert (extreme.observations["session_key"] == 1002).all()
+
+    soft_inv = investigate_soft_stint_slopes(analysis.stint_results, combined)
+    assert soft_inv.total_soft_stints == 6
+    race_prog = investigate_race_progress(combined)
+    assert len(race_prog.within_stint_correlations) == 8
+    assert set(race_prog.within_stint_correlations["session_key"]) == {1001, 1002}

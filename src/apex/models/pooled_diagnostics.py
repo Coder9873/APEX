@@ -26,7 +26,11 @@ from apex.models.pooled_models import (
     fit_ols_with_cluster_se,
     prepare_pooled_modelling_dataset,
 )
-from apex.models.within_stint import COMPOUND_COLORS
+from apex.models.within_stint import (
+    COMPOUND_COLORS,
+    STINT_CLUSTER_KEY_COLUMNS,
+    validate_session_key_column,
+)
 from apex.models.within_stint_diagnostics import DEFAULT_RACE_SEGMENTS
 
 DEFAULT_MIN_RECOMMENDED_CLUSTERS = 30
@@ -406,8 +410,11 @@ def compare_model_d_clustering(
     n_obs, n_cols = X.shape
 
     driver_groups = prepared.data.groupby("driver_number", sort=False).indices
+    validate_session_key_column(
+        prepared.data, require_non_null=True, context="Prepared modelling DataFrame"
+    )
     driver_stint_groups = prepared.data.groupby(
-        ["driver_number", "stint_number"], sort=False
+        list(STINT_CLUSTER_KEY_COLUMNS), sort=False
     ).indices
 
     if rank_diag.is_full_rank:
@@ -516,7 +523,7 @@ def compare_model_d_clustering(
                 "term": term,
                 "estimate": est,
                 "covariance_type": "driver_stint_cr1",
-                "grouping_variable": "driver_number,stint_number",
+                "grouping_variable": "session_key,driver_number,stint_number",
                 "cluster_count": int(len(driver_stint_groups)),
                 "degrees_of_freedom": int(max(0, stint_diag.cluster_count - 1)),
                 "finite_sample_correction": float(stint_diag.small_sample_multiplier),
@@ -1193,6 +1200,7 @@ def run_model_d_ablation(
 # ---------------------------------------------------------------------------
 
 INFLUENTIAL_EXPORT_COLUMNS: tuple[str, ...] = (
+    "session_key",
     "driver_number",
     "stint_number",
     "lap_number",
@@ -1251,8 +1259,12 @@ def compute_influence_diagnostics(
     leverage_thresh = float(2.0 * k / n_obs) if n_obs > 0 else float("nan")
     cooks_thresh = float(4.0 / n_obs) if n_obs > 0 else float("nan")
 
+    validate_session_key_column(
+        prepared.data, require_non_null=True, context="Prepared modelling DataFrame"
+    )
     obs_df = pd.DataFrame(
         {
+            "session_key": prepared.data["session_key"].to_numpy(),
             "driver_number": prepared.data["driver_number"].to_numpy(),
             "stint_number": prepared.data["stint_number"].to_numpy(),
             "lap_number": prepared.data["lap_number"].to_numpy(),
@@ -1345,8 +1357,8 @@ def compute_influence_diagnostics(
     influential_df = (
         obs_df.loc[any_flag, list(INFLUENTIAL_EXPORT_COLUMNS)]
         .sort_values(
-            by=["cooks_distance", "leverage", "driver_number", "lap_number"],
-            ascending=[False, False, True, True],
+            by=["cooks_distance", "leverage", "session_key", "driver_number", "lap_number"],
+            ascending=[False, False, True, True, True],
             na_position="last",
         )
         .reset_index(drop=True)
@@ -1537,8 +1549,8 @@ def investigate_lap_one_influence(
     lap1_obs = (
         all_obs.loc[all_obs["lap_number"] == 1]
         .sort_values(
-            by=["cooks_distance", "leverage", "driver_number"],
-            ascending=[False, False, True],
+            by=["cooks_distance", "leverage", "session_key", "driver_number"],
+            ascending=[False, False, True, True],
             na_position="last",
         )
         .reset_index(drop=True)
@@ -1610,8 +1622,11 @@ def _fit_model_d_omitting_lap_one_indicator(
 
     rank_diag = check_matrix_rank(X, feature_names)
     n_obs, n_cols = X.shape
+    validate_session_key_column(
+        prepared_no_lap1.data, require_non_null=True, context="Prepared modelling DataFrame"
+    )
     cluster_groups = prepared_no_lap1.data.groupby(
-        ["driver_number", "stint_number"], sort=False
+        list(STINT_CLUSTER_KEY_COLUMNS), sort=False
     ).indices
     n_clusters = len(cluster_groups)
 
@@ -1759,8 +1774,11 @@ def _compute_implied_compound_slope_stats(
         X = X_raw
         feature_names = names_raw
 
+    validate_session_key_column(
+        prepared.data, require_non_null=True, context="Prepared modelling DataFrame"
+    )
     cluster_groups = prepared.data.groupby(
-        ["driver_number", "stint_number"], sort=False
+        list(STINT_CLUSTER_KEY_COLUMNS), sort=False
     ).indices
     n_obs, n_cols = X.shape
     n_clusters = len(cluster_groups)

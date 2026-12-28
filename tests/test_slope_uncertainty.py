@@ -49,6 +49,7 @@ def _make_synthetic_dataset(*, n_drivers: int = 5, seed: int = 55) -> pd.DataFra
                 )
                 rows.append(
                     {
+                        "session_key": 1001,
                         "driver_number": drv,
                         "stint_number": stint_num,
                         "lap_number": lap,
@@ -269,3 +270,19 @@ def test_compute_compound_tyre_age_slopes_rejects_rank_deficient_fit() -> None:
         compute_compound_tyre_age_slopes(
             prepared, bad_fit, model_version="Unmodified No Lap 1"
         )
+
+
+def test_slope_uncertainty_separates_same_driver_stint_clusters_across_sessions() -> None:
+    df_a = _make_synthetic_dataset(n_drivers=4, seed=11)
+    df_b = _make_synthetic_dataset(n_drivers=4, seed=29)
+    df_b["session_key"] = 1002
+    combined = pd.concat([df_a, df_b], ignore_index=True)
+
+    prepared = prepare_pooled_modelling_dataset(combined)
+    fit = fit_ols_with_cluster_se(prepared, "Model D")
+    slopes = compute_compound_tyre_age_slopes(
+        prepared, fit, model_version="Two-Session Synthetic"
+    )
+    # 4 drivers x 2 stints x 2 sessions = 16 distinct clusters (not 8).
+    assert (slopes["driver_stint_clusters"] == 16).all()
+    assert (slopes["degrees_of_freedom"] == 15).all()

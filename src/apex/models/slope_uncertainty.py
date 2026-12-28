@@ -29,7 +29,11 @@ from apex.models.pooled_models import (
     build_model_design_matrix,
     fit_ols_with_cluster_se,
 )
-from apex.models.within_stint import COMPOUND_COLORS
+from apex.models.within_stint import (
+    COMPOUND_COLORS,
+    STINT_CLUSTER_KEY_COLUMNS,
+    validate_session_key_column,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -229,8 +233,11 @@ def compute_compound_tyre_age_slopes(
         X = X_raw
         feature_names = names_raw
 
+    validate_session_key_column(
+        prepared.data, require_non_null=True, context="Prepared modelling DataFrame"
+    )
     cluster_groups = prepared.data.groupby(
-        ["driver_number", "stint_number"], sort=False
+        list(STINT_CLUSTER_KEY_COLUMNS), sort=False
     ).indices
     cov_mat, cr1_mult, df_cluster = compute_cr1_covariance_matrix(
         X, fit.residuals, cluster_groups
